@@ -1,0 +1,155 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as Crypto from "expo-crypto";
+
+export interface ContaBancaria {
+  sync_uuid: string;
+  nome: string;
+  agencia?: string;
+  conta_corrente?: string;
+  limite_cheque_especial: number;
+  excluido_em?: string | null;
+  atualizado_em: string;
+  pendente_sync: number;
+}
+
+export interface CartaoCredito {
+  sync_uuid: string;
+  nome: string;
+  limite: number;
+  dia_fechamento: number;
+  dia_vencimento: number;
+  ativo: number; // 1 ou 0
+  atualizado_em: string;
+  pendente_sync: number;
+}
+
+export interface Lancamento {
+  sync_uuid: string;
+  grupo_id: string | null;
+  competencia: string; // YYYY-MM
+  tipo: "DESPESA" | "RECEITA" | "APLICACAO";
+  periodo: "ATE_25" | "APOS_25" | null;
+  descricao: string;
+  valor: number;
+  status: "PENDENTE" | "AGENDADO" | "PAGO";
+  frequencia: "UNICO" | "PARCELADO" | "INDETERMINADO";
+  data_lancamento: string | null;
+  data_agendamento: string | null;
+  data_vencimento: string | null;
+  cartao_sync_uuid: string | null;
+  atualizado_em: string;
+  pendente_sync: number;
+}
+
+export interface DespesaDiaria {
+  sync_uuid: string;
+  competencia: string;
+  data_gasto: string; // YYYY-MM-DD
+  descricao: string;
+  valor: number;
+  excluido_em: string | null;
+  atualizado_em: string;
+  pendente_sync: number;
+}
+
+export interface CompraCartao {
+  sync_uuid: string;
+  cartao_sync_uuid: string;
+  data_compra: string; // YYYY-MM-DD
+  descricao: string;
+  valor_total: number;
+  total_parcelas: number;
+  atualizado_em: string;
+  pendente_sync: number;
+}
+
+export interface ParcelaCartao {
+  sync_uuid: string;
+  compra_sync_uuid: string;
+  cartao_sync_uuid: string;
+  competencia: string;
+  numero_parcela: number;
+  total_parcelas: number;
+  valor_parcela: number;
+  conciliado: number; // 1 = L, 0 = NL
+  atualizado_em: string;
+  pendente_sync: number;
+}
+
+export interface BancoLocal {
+  contas_bancarias: ContaBancaria[];
+  cartoes_credito: CartaoCredito[];
+  lancamentos: Lancamento[];
+  despesas_diarias: DespesaDiaria[];
+  compras_cartao: CompraCartao[];
+  parcelas_cartao: ParcelaCartao[];
+}
+
+const KEY_BANCO = "@financeiro_db_v1";
+const KEY_CONFIG = "@financeiro_config_v1";
+
+const BANCO_VAZIO: BancoLocal = {
+  contas_bancarias: [],
+  cartoes_credito: [],
+  lancamentos: [],
+  despesas_diarias: [],
+  compras_cartao: [],
+  parcelas_cartao: [],
+};
+
+export function gerarUuid(): string {
+  try {
+    return Crypto.randomUUID();
+  } catch {
+    // Fallback seguro caso teste em navegador via IP HTTP local
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+      const r = (Math.random() * 16) | 0;
+      const v = c === "x" ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    });
+  }
+}
+
+export function agoraIso(): string {
+  return new Date().toISOString().slice(0, 19).replace("T", " ");
+}
+
+export async function lerBanco(): Promise<BancoLocal> {
+  const raw = await AsyncStorage.getItem(KEY_BANCO);
+  if (!raw) return { ...BANCO_VAZIO };
+  try {
+    const parsed = JSON.parse(raw);
+    return {
+      contas_bancarias: parsed.contas_bancarias ?? [],
+      cartoes_credito: parsed.cartoes_credito ?? [],
+      lancamentos: parsed.lancamentos ?? [],
+      despesas_diarias: parsed.despesas_diarias ?? [],
+      compras_cartao: parsed.compras_cartao ?? [],
+      parcelas_cartao: parsed.parcelas_cartao ?? [],
+    };
+  } catch {
+    return { ...BANCO_VAZIO };
+  }
+}
+
+export async function salvarBanco(dados: BancoLocal): Promise<void> {
+  await AsyncStorage.setItem(KEY_BANCO, JSON.stringify(dados));
+}
+
+export async function getConfig(chave: string, padrao = ""): Promise<string> {
+  const raw = await AsyncStorage.getItem(KEY_CONFIG);
+  if (!raw) return padrao;
+  try {
+    const map = JSON.parse(raw) as Record<string, string>;
+    return map[chave] ?? padrao;
+  } catch {
+    return padrao;
+  }
+}
+
+export async function setConfig(chave: string, valor: string): Promise<void> {
+  const raw = await AsyncStorage.getItem(KEY_CONFIG);
+  const map: Record<string, string> = raw ? JSON.parse(raw) : {};
+  map[chave] = valor;
+  await AsyncStorage.setItem(KEY_CONFIG, JSON.stringify(map));
+}

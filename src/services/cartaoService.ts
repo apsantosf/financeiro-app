@@ -1,0 +1,301 @@
+import {
+    agoraIso,
+    BancoLocal,
+    CartaoCredito,
+    gerarUuid,
+    lerBanco,
+    salvarBanco,
+} from "../database/db";
+import { deslocarCompetencia } from "./calendarioHelper";
+
+export function calcularCompetenciaInicial(
+  dataCompra: string,
+  diaFechamento: number,
+): string {
+  const [y, m, d] = dataCompra.split("-").map(Number);
+  const baseComp = `${y}-${String(m).padStart(2, "0")}`;
+  return d >= diaFechamento ? deslocarCompetencia(baseComp, 1) : baseComp;
+}
+
+export function sincronizarFaturaNoBanco(
+  banco: BancoLocal,
+  cartaoSyncUuid: string,
+  competencia: string,
+): void {
+  const cartao = banco.cartoes_credito.find(
+    (c) => c.sync_uuid === cartaoSyncUuid,
+  );
+  if (!cartao) return;
+
+  const totalFatura =
+    Math.round(
+      banco.parcelas_cartao
+        .filter(
+          (p) =>
+            p.cartao_sync_uuid === cartaoSyncUuid &&
+            p.competencia === competencia,
+        )
+        .reduce((acc, p) => acc + p.valor_parcela, 0) * 100,
+    ) / 100;
+
+  const idxExistente = banco.lancamentos.findIndex(
+    (l) =>
+      l.cartao_sync_uuid === cartaoSyncUuid &&
+      l.competencia === competencia &&
+      l.tipo === "DESPESA" &&
+      l.valor > 0,
+  );
+
+  // Se já foi pago no Contas a Pagar, não altera automaticamente
+  if (idxExistente >= 0 && banco.lancamentos[idxExistente].status === "PAGO") {
+    return;
+  }
+
+  if (totalFatura <= 0) {
+    if (idxExistente >= 0) {
+      banco.lancamentos.splice(idxExistente, 1);
+    }
+    return;
+  }
+
+  const [ano, mes] = competencia.split("-").map(Number);
+  const ultimoDia = new Date(ano, mes, 0).getDate();
+  const diaVenc = Math.min(cartao.dia_vencimento, ultimoDia);
+  const dataVenc = `${competencia}-${String(diaVenc).padStart(2, "0")}`;
+  const periodo = cartao.dia_vencimento <= 25 ? "ATE_25" : "APOS_25";
+  const descricao = `Fatura Cartão: ${cartao.nome}`;
+  const agora = agoraIso();
+
+  if (idxExistente >= 0) {
+    banco.lancamentos[idxExistente] = {
+      ...banco.lancamentos[idxExistente],
+      valor: totalFatura,
+      periodo,
+      descricao,
+      data_vencimento: dataVenc,
+      atualizado_em: agora,
+      pendente_sync: 1,
+    };
+  } else {
+    banco.lancamentos.push({
+      sync_uuid: gerarUuid(),
+      grupo_id: null,
+      competencia,
+      tipo: "DESPESA",
+      periodo,
+      descricao,
+      valor: totalFatura,
+      status: "PENDENTE",
+      frequencia: "UNICO",
+      data_lancamento: agora,
+      data_agendamento: null,
+      data_vencimento: dataVenc,
+      cartao_sync_uuid: cartaoSyncUuid,
+      atualizado_em: agora,
+      pendente_sync: 1,
+    });
+  }
+}
+
+export async function listarCartoes(): Promise<CartaoCredito[]> {
+  const banco = await lerBanco();
+  return [...banco.cartoes_credito].sort((a, b) => {
+    if (b.ativo !== a.ativo) return b.ativo - a.ativo;
+    return a.nome.localeCompare(b.nome, "pt-BR");
+  });
+}
+
+export async function salvarCartao(dados: {
+  sync_uuid?: string;
+  nome: string;
+  limite: number;
+  dia_fechamento: number;
+  dia_vencimento: number;
+  ativo?: number;
+}): Promise<void> {
+  const nome = dados.nome.trim();
+  if (!nome) throw new Error("Informe o nome do cartão.");
+
+  const banco = await lerBanco();
+  const agora = agoraIso();
+  const diaFech = Math.max(1, Math.min(31, Math.round(dados.dia_fechamento)));
+  const diaVenc = Math.max(1, Math.min(31, Math.round(dados.dia_vencimento)));
+
+  if (dados.sync_uuid) {
+    const idx = banco.cartoes_credito.findIndex(
+      (c) => c.sync_uuid === dados.sync_uuid,
+    );
+    if (idx >= 0) {
+      banco.cartoes_credito[idx] = {
+        ...banco.cartoes_credito[idx],
+        nome,
+        limite: Math.max(0, dados.limite),
+        dia_fechamento: diaFech,
+        dia_vencimento: diaVenc,
+        ativo: dados.ativo ?? 1,
+        atualizado_em: agora,
+        pendente_sync: 1,
+      };
+    }
+  } else {
+    banco.cartoes_credito.push({
+      sync_uuid: gerarUuid(),
+      nome,
+      limite: Math.max(0, dados.limite),
+      dia_fechamento: diaFech,
+      dia_vencimento: diaVenc,
+      ativo: 1,
+      atualizado_em: agora,
+      pendente_sync: 1,
+    });
+  }
+
+  await salvarBanco(banco);
+}
+
+export async function registrarCompraCartao(params: {
+  cartao_sync_uuid: string;
+  data_compra: string;
+  descricao: string;
+  valor_total: number;
+  total_parcelas: number;
+}): Promise<string> {
+  const descricao = params.descricao.trim();
+  if (!descricao) throw new Error("Informe a descrição da compra.");
+  if (params.valor_total <= 0) throw new Error("Informe um valor válido.");
+
+  const banco = await lerBanco();
+  const cartao = banco.cartoes_credito.find(
+    (c) => c.sync_uuid === params.cartao_sync_uuid && c.ativo === 1,
+  );
+  if (!cartao) throw new Error("Cartão não encontrado ou inativo.");
+
+  const totalParcelas = Math.max(
+    1,
+    Math.min(48, Math.round(params.total_parcelas)),
+  );
+  const compInicial = calcularCompetenciaInicial(
+    params.data_compra,
+    cartao.dia_fechamento,
+  );
+  const agora = agoraIso();
+  const compraUuid = gerarUuid();
+
+  banco.compras_cartao.push({
+    sync_uuid: compraUuid,
+    cartao_sync_uuid: cartao.sync_uuid,
+    data_compra: params.data_compra,
+    descricao,
+    valor_total: Math.round(params.valor_total * 100) / 100,
+    total_parcelas: totalParcelas,
+    atualizado_em: agora,
+    pendente_sync: 1,
+  });
+
+  const valorBase =
+    Math.floor((params.valor_total / totalParcelas) * 100) / 100;
+  const somaBase = Math.round(valorBase * (totalParcelas - 1) * 100) / 100;
+  const valorUltima = Math.round((params.valor_total - somaBase) * 100) / 100;
+
+  const compsAfetadas: string[] = [];
+  for (let i = 1; i <= totalParcelas; i++) {
+    const compParc = deslocarCompetencia(compInicial, i - 1);
+    banco.parcelas_cartao.push({
+      sync_uuid: gerarUuid(),
+      compra_sync_uuid: compraUuid,
+      cartao_sync_uuid: cartao.sync_uuid,
+      competencia: compParc,
+      numero_parcela: i,
+      total_parcelas: totalParcelas,
+      valor_parcela: i === totalParcelas ? valorUltima : valorBase,
+      conciliado: 0,
+      atualizado_em: agora,
+      pendente_sync: 1,
+    });
+    compsAfetadas.push(compParc);
+  }
+
+  for (const c of compsAfetadas) {
+    sincronizarFaturaNoBanco(banco, cartao.sync_uuid, c);
+  }
+
+  await salvarBanco(banco);
+  return compInicial;
+}
+
+export async function alternarConciliacaoParcela(
+  parcelaSyncUuid: string,
+): Promise<void> {
+  const banco = await lerBanco();
+  const p = banco.parcelas_cartao.find(
+    (item) => item.sync_uuid === parcelaSyncUuid,
+  );
+  if (!p) return;
+  p.conciliado = p.conciliado === 1 ? 0 : 1;
+  p.atualizado_em = agoraIso();
+  p.pendente_sync = 1;
+  await salvarBanco(banco);
+}
+
+export async function estornarCompraCartao(
+  compraSyncUuid: string,
+  compAtual: string,
+): Promise<void> {
+  const banco = await lerBanco();
+  const compra = banco.compras_cartao.find(
+    (c) => c.sync_uuid === compraSyncUuid,
+  );
+  if (!compra || compra.valor_total <= 0) return;
+
+  const parcelasAlvo = banco.parcelas_cartao
+    .filter(
+      (p) =>
+        p.compra_sync_uuid === compraSyncUuid &&
+        p.competencia >= compAtual &&
+        p.valor_parcela > 0,
+    )
+    .sort((a, b) => a.competencia.localeCompare(b.competencia));
+
+  if (parcelasAlvo.length === 0) return;
+
+  const somaEstorno =
+    Math.round(
+      parcelasAlvo.reduce((acc, p) => acc + p.valor_parcela, 0) * 100,
+    ) / 100;
+  const agora = agoraIso();
+  const estornoCompraUuid = gerarUuid();
+
+  banco.compras_cartao.push({
+    sync_uuid: estornoCompraUuid,
+    cartao_sync_uuid: compra.cartao_sync_uuid,
+    data_compra: agora.slice(0, 10),
+    descricao: `ESTORNO: ${compra.descricao}`,
+    valor_total: -Math.abs(somaEstorno),
+    total_parcelas: parcelasAlvo.length,
+    atualizado_em: agora,
+    pendente_sync: 1,
+  });
+
+  const compsAfetadas = new Set<string>();
+  for (const p of parcelasAlvo) {
+    banco.parcelas_cartao.push({
+      sync_uuid: gerarUuid(),
+      compra_sync_uuid: estornoCompraUuid,
+      cartao_sync_uuid: compra.cartao_sync_uuid,
+      competencia: p.competencia,
+      numero_parcela: p.numero_parcela,
+      total_parcelas: p.total_parcelas,
+      valor_parcela: -Math.abs(p.valor_parcela),
+      conciliado: 0,
+      atualizado_em: agora,
+      pendente_sync: 1,
+    });
+    compsAfetadas.add(p.competencia);
+  }
+
+  for (const c of compsAfetadas) {
+    sincronizarFaturaNoBanco(banco, compra.cartao_sync_uuid, c);
+  }
+
+  await salvarBanco(banco);
+}
