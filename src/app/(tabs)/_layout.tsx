@@ -1,7 +1,11 @@
 import { Ionicons } from "@expo/vector-icons";
+import Constants from "expo-constants";
 import { Redirect, Tabs } from "expo-router";
+import { Text } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { estaDesbloqueado } from "../../services/authService";
+
+const VERSAO_APP = Constants.expoConfig?.version ?? "1.0.0";
 
 export default function TabsLayout() {
   const insets = useSafeAreaInsets();
@@ -44,6 +48,23 @@ export default function TabsLayout() {
         headerStyle: { backgroundColor: "#1f2937" },
         headerTintColor: "#fff",
         headerTitleStyle: { fontSize: 16, fontWeight: "700" },
+        headerRight: () => (
+          <Text
+            style={{
+              color: "#d1d5db",
+              backgroundColor: "#374151",
+              fontSize: 11,
+              fontWeight: "700",
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: 999,
+              marginRight: 12,
+              overflow: "hidden",
+            }}
+          >
+            v{VERSAO_APP}
+          </Text>
+        ),
       }}
     >
       <Tabs.Screen
