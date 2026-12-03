@@ -1,0 +1,290 @@
+import { getConfig, lerBanco, salvarBanco, setConfig } from "../database/db";
+
+export interface ResultadoVinculo {
+  id: number;
+  nome: string;
+  usuario: string;
+  perfil: string;
+}
+
+export interface ResultadoSync {
+  enviados: number;
+  recebidos: number;
+  pushBloqueado: boolean;
+  perfil: string;
+  usuarioNome: string;
+  servidorAgora: string;
+}
+
+function limparUrl(url: string): string {
+  return url.trim().replace(/\/+$/, "");
+}
+
+function formatarDataHoraLocal(agora = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(agora.getDate())}/${pad(agora.getMonth() + 1)}/${agora.getFullYear()} ${pad(
+    agora.getHours(),
+  )}:${pad(agora.getMinutes())}`;
+}
+
+function mesclarPorUuid<T extends { sync_uuid: string; pendente_sync: number }>(
+  atuais: T[],
+  recebidos: any[],
+): number {
+  if (!Array.isArray(recebidos) || recebidos.length === 0) return 0;
+
+  let qtd = 0;
+  for (const item of recebidos) {
+    if (!item?.sync_uuid) continue;
+    const novo = { ...item, pendente_sync: 0 } as T;
+    const idx = atuais.findIndex((x) => x.sync_uuid === item.sync_uuid);
+    if (idx >= 0) {
+      atuais[idx] = { ...atuais[idx], ...novo };
+    } else {
+      atuais.push(novo);
+    }
+    qtd++;
+  }
+  return qtd;
+}
+
+export async function vincularDispositivo(params: {
+  urlPc: string;
+  usuario: string;
+  senha: string;
+  nomeDispositivo: string;
+}): Promise<ResultadoVinculo> {
+  const baseUrl = limparUrl(params.urlPc);
+  if (!baseUrl) throw new Error("Informe o endereço do servidor PHP no PC.");
+
+  const resp = await fetch(`${baseUrl}/api/vincular.php`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      usuario: params.usuario.trim(),
+      senha: params.senha,
+      nome_dispositivo: params.nomeDispositivo.trim() || "Android",
+    }),
+  });
+
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data?.ok || !data?.token) {
+    throw new Error(data?.erro || `Falha ao vincular (HTTP ${resp.status}).`);
+  }
+
+  await setConfig("pc_url", baseUrl);
+  await setConfig("sync_token", data.token);
+  await setConfig("sync_usuario_nome", data.usuario?.nome || "");
+  await setConfig("sync_usuario_perfil", data.usuario?.perfil || "OPERADOR");
+  await setConfig("ultimo_sync_utc", "");
+  await setConfig("ultimo_sync", "Vinculado (aguardando 1º sync)");
+
+  return data.usuario as ResultadoVinculo;
+}
+
+export async function desvincularDispositivo(): Promise<void> {
+  await setConfig("sync_token", "");
+  await setConfig("sync_usuario_nome", "");
+  await setConfig("sync_usuario_perfil", "");
+  await setConfig("ultimo_sync_utc", "");
+  await setConfig("ultimo_sync", "Nunca sincronizado");
+}
+
+export async function sincronizarAgora(): Promise<ResultadoSync> {
+  const [urlRaw, token, ultimoSyncUtc] = await Promise.all([
+    getConfig("pc_url", ""),
+    getConfig("sync_token", ""),
+    getConfig("ultimo_sync_utc", ""),
+  ]);
+
+  const baseUrl = limparUrl(urlRaw);
+  if (!baseUrl) throw new Error("Endereço do servidor PC não configurado.");
+  if (!token || token === "fin_sync_2026") {
+    throw new Error(
+      "Aparelho ainda não vinculado. Faça o vínculo com seu usuário do PC.",
+    );
+  }
+
+  const banco = await lerBanco();
+
+  const push = {
+    contas_bancarias: banco.contas_bancarias.filter(
+      (x) => x.pendente_sync === 1,
+    ),
+    cartoes_credito: banco.cartoes_credito.filter((x) => x.pendente_sync === 1),
+    lancamentos: banco.lancamentos.filter((x) => x.pendente_sync === 1),
+    despesas_diarias: banco.despesas_diarias.filter(
+      (x) => x.pendente_sync === 1,
+    ),
+    compras_cartao: banco.compras_cartao.filter((x) => x.pendente_sync === 1),
+    parcelas_cartao: banco.parcelas_cartao.filter((x) => x.pendente_sync === 1),
+  };
+
+  const resp = await fetch(`${baseUrl}/api/sync.php`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      token,
+      ultimo_sync: ultimoSyncUtc || null,
+      push,
+    }),
+  });
+
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data?.ok) {
+    throw new Error(
+      data?.erro || `Erro na sincronização (HTTP ${resp.status}).`,
+    );
+  }
+
+  // Se o push foi aceito, marca os registros enviados como sincronizados
+  if (!data.push_bloqueado) {
+    const marcarEnviados = (
+      lista: { sync_uuid: string; pendente_sync: number }[],
+      enviados: { sync_uuid: string }[],
+    ) => {
+      const setUuids = new Set(enviados.map((e) => e.sync_uuid));
+      for (const item of lista) {
+        if (setUuids.has(item.sync_uuid)) {
+          item.pendente_sync = 0;
+        }
+      }
+    };
+
+    marcarEnviados(banco.contas_bancarias, push.contas_bancarias);
+    marcarEnviados(banco.cartoes_credito, push.cartoes_credito);
+    marcarEnviados(banco.lancamentos, push.lancamentos);
+    marcarEnviados(banco.despesas_diarias, push.despesas_diarias);
+    marcarEnviados(banco.compras_cartao, push.compras_cartao);
+    marcarEnviados(banco.parcelas_cartao, push.parcelas_cartao);
+  }
+
+  // Aplica o Pull (PC -> Celular)
+  const pull = data.pull || {};
+  let recebidos = 0;
+  recebidos += mesclarPorUuid(banco.contas_bancarias, pull.contas_bancarias);
+  recebidos += mesclarPorUuid(banco.cartoes_credito, pull.cartoes_credito);
+  recebidos += mesclarPorUuid(banco.lancamentos, pull.lancamentos);
+  recebidos += mesclarPorUuid(banco.despesas_diarias, pull.despesas_diarias);
+  recebidos += mesclarPorUuid(banco.compras_cartao, pull.compras_cartao);
+  recebidos += mesclarPorUuid(banco.parcelas_cartao, pull.parcelas_cartao);
+
+  await salvarBanco(banco);
+
+  if (data.servidor_agora) {
+    await setConfig("ultimo_sync_utc", String(data.servidor_agora));
+  }
+  await setConfig("ultimo_sync", formatarDataHoraLocal());
+  if (data.perfil) await setConfig("sync_usuario_perfil", String(data.perfil));
+  if (data.usuario_nome) {
+    await setConfig("sync_usuario_nome", String(data.usuario_nome));
+  }
+
+  const stats = data.stats_push || {};
+  const enviados = Object.values(stats).reduce(
+    (acc: number, v: any) => acc + Number(v || 0),
+    0,
+  );
+
+  return {
+    enviados,
+    recebidos,
+    pushBloqueado: Boolean(data.push_bloqueado),
+    perfil: String(data.perfil || ""),
+    usuarioNome: String(data.usuario_nome || ""),
+    servidorAgora: String(data.servidor_agora || ""),
+  };
+}
+
+export async function restaurarDoPc(): Promise<ResultadoSync> {
+  const [urlRaw, token] = await Promise.all([
+    getConfig("pc_url", ""),
+    getConfig("sync_token", ""),
+  ]);
+
+  const baseUrl = limparUrl(urlRaw);
+  if (!baseUrl) throw new Error("Endereço do servidor PC não configurado.");
+  if (!token || token === "fin_sync_2026") {
+    throw new Error(
+      "Aparelho ainda não vinculado. Faça o vínculo com seu usuário do PC.",
+    );
+  }
+
+  // Envia push vazio e ultimo_sync = null para forçar carga completa do PC
+  const resp = await fetch(`${baseUrl}/api/sync.php`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      token,
+      ultimo_sync: null,
+      push: {
+        contas_bancarias: [],
+        cartoes_credito: [],
+        lancamentos: [],
+        despesas_diarias: [],
+        compras_cartao: [],
+        parcelas_cartao: [],
+      },
+    }),
+  });
+
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data?.ok) {
+    throw new Error(
+      data?.erro || `Erro ao baixar base do PC (HTTP ${resp.status}).`,
+    );
+  }
+
+  // Só limpa os dados locais depois de receber a resposta válida do PC
+  const bancoAtual = await lerBanco();
+  const bancoLimpo: typeof bancoAtual = {
+    ...bancoAtual,
+    contas_bancarias: [],
+    cartoes_credito: [],
+    lancamentos: [],
+    despesas_diarias: [],
+    compras_cartao: [],
+    parcelas_cartao: [],
+  };
+
+  const pull = data.pull || {};
+  let recebidos = 0;
+  recebidos += mesclarPorUuid(
+    bancoLimpo.contas_bancarias,
+    pull.contas_bancarias,
+  );
+  recebidos += mesclarPorUuid(bancoLimpo.cartoes_credito, pull.cartoes_credito);
+  recebidos += mesclarPorUuid(bancoLimpo.lancamentos, pull.lancamentos);
+  recebidos += mesclarPorUuid(
+    bancoLimpo.despesas_diarias,
+    pull.despesas_diarias,
+  );
+  recebidos += mesclarPorUuid(bancoLimpo.compras_cartao, pull.compras_cartao);
+  recebidos += mesclarPorUuid(bancoLimpo.parcelas_cartao, pull.parcelas_cartao);
+
+  await salvarBanco(bancoLimpo);
+
+  if (data.servidor_agora) {
+    await setConfig("ultimo_sync_utc", String(data.servidor_agora));
+  }
+  await setConfig("ultimo_sync", formatarDataHoraLocal());
+  if (data.perfil) await setConfig("sync_usuario_perfil", String(data.perfil));
+  if (data.usuario_nome) {
+    await setConfig("sync_usuario_nome", String(data.usuario_nome));
+  }
+
+  return {
+    enviados: 0,
+    recebidos,
+    pushBloqueado: Boolean(data.push_bloqueado),
+    perfil: String(data.perfil || ""),
+    usuarioNome: String(data.usuario_nome || ""),
+    servidorAgora: String(data.servidor_agora || ""),
+  };
+}

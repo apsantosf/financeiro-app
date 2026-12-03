@@ -1,6 +1,8 @@
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useState } from "react";
 import {
+  ActivityIndicator,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -20,14 +22,32 @@ import {
   listarContasBancarias,
   salvarContaBancaria,
 } from "../../services/financeiroService";
+import {
+  desvincularDispositivo,
+  restaurarDoPc,
+  sincronizarAgora,
+  vincularDispositivo,
+} from "../../services/syncService";
 import { avisar, brl, confirmar, parseValorBR } from "../../utils/ui";
 
 export default function TelaConfig() {
   const router = useRouter();
+
+  // Sincronização
   const [urlPc, setUrlPc] = useState("");
   const [tokenSync, setTokenSync] = useState("");
+  const [usuarioNome, setUsuarioNome] = useState("");
+  const [usuarioPerfil, setUsuarioPerfil] = useState("");
   const [ultimoSync, setUltimoSync] = useState("Nunca sincronizado");
   const [pendentes, setPendentes] = useState(0);
+
+  // Formulário de vínculo
+  const [loginPc, setLoginPc] = useState("");
+  const [senhaPc, setSenhaPc] = useState("");
+  const [nomeDispositivo, setNomeDispositivo] = useState(
+    Platform.OS === "web" ? "Navegador PC" : "Android",
+  );
+  const [ocupadoSync, setOcupadoSync] = useState(false);
 
   // Bancos e Cheque Especial
   const [contas, setContas] = useState<ContaBancaria[]>([]);
@@ -44,15 +64,25 @@ export default function TelaConfig() {
   const [novaSenha, setNovaSenha] = useState("");
 
   const carregar = useCallback(async () => {
-    const [u, t, ult, listaContas, banco] = await Promise.all([
-      getConfig("pc_url", "http://192.168.0.72:8000"),
-      getConfig("sync_token", "fin_sync_2026"),
+    const defaultUrl =
+      Platform.OS === "web"
+        ? "http://localhost:8000"
+        : "http://192.168.0.72:8000";
+
+    const [u, t, uNome, uPerf, ult, listaContas, banco] = await Promise.all([
+      getConfig("pc_url", defaultUrl),
+      getConfig("sync_token", ""),
+      getConfig("sync_usuario_nome", ""),
+      getConfig("sync_usuario_perfil", ""),
       getConfig("ultimo_sync", "Nunca sincronizado"),
       listarContasBancarias(),
       lerBanco(),
     ]);
+
     setUrlPc(u);
-    setTokenSync(t);
+    setTokenSync(t === "fin_sync_2026" ? "" : t);
+    setUsuarioNome(uNome);
+    setUsuarioPerfil(uPerf);
     setUltimoSync(ult);
     setContas(listaContas);
 
@@ -72,16 +102,96 @@ export default function TelaConfig() {
     }, [carregar]),
   );
 
-  async function handleSalvarRede() {
-    await setConfig("pc_url", urlPc.trim().replace(/\/+$/, ""));
-    await setConfig("sync_token", tokenSync.trim());
-    avisar("Salvo", "Configurações do servidor PC atualizadas.");
+  const estaVinculado = tokenSync.length > 20;
+
+  async function handleVincular() {
+    if (!loginPc.trim() || !senhaPc) {
+      avisar("Atenção", "Informe o usuário e a senha cadastrados no PC.");
+      return;
+    }
+    setOcupadoSync(true);
+    try {
+      const user = await vincularDispositivo({
+        urlPc,
+        usuario: loginPc,
+        senha: senhaPc,
+        nomeDispositivo,
+      });
+      setSenhaPc("");
+      await carregar();
+      avisar(
+        "Vinculado!",
+        `Conectado como ${user.nome} (${user.perfil}). Toque em "Sincronizar Agora" para trocar os dados.`,
+      );
+    } catch (e: any) {
+      avisar(
+        "Erro ao vincular",
+        e?.message || "Não foi possível conectar ao PC.",
+      );
+    } finally {
+      setOcupadoSync(false);
+    }
   }
 
-  function handleSincronizar() {
-    avisar(
-      "Próxima Etapa",
-      "O motor de sincronização bidirecional (PHP + App) será ligado agora na Etapa 3.",
+  async function handleSincronizar() {
+    setOcupadoSync(true);
+    try {
+      await setConfig("pc_url", urlPc.trim().replace(/\/+$/, ""));
+      const res = await sincronizarAgora();
+      await carregar();
+
+      const msgExtra = res.pushBloqueado
+        ? "\n\nAviso: seu perfil é VISUALIZADOR — os dados do PC foram baixados, mas envios deste aparelho foram bloqueados."
+        : "";
+
+      avisar(
+        "Sincronização concluída",
+        `Enviados ao PC: ${res.enviados}\nRecebidos do PC: ${res.recebidos}${msgExtra}`,
+      );
+    } catch (e: any) {
+      avisar(
+        "Erro na sincronização",
+        e?.message || "Falha ao sincronizar com o PC.",
+      );
+    } finally {
+      setOcupadoSync(false);
+    }
+  }
+
+  function handleRestaurarDoPc() {
+    confirmar(
+      "Substituir dados deste aparelho",
+      "Isso vai apagar todos os dados locais do app (inclusive lançamentos ainda não enviados) e baixar uma cópia exata do PC. Deseja continuar?",
+      async () => {
+        setOcupadoSync(true);
+        try {
+          await setConfig("pc_url", urlPc.trim().replace(/\/+$/, ""));
+          const res = await restaurarDoPc();
+          await carregar();
+          avisar(
+            "Base local substituída",
+            `Dados locais zerados e recarregados do PC.\nRegistros recebidos: ${res.recebidos}`,
+          );
+        } catch (e: any) {
+          avisar(
+            "Erro ao recarregar",
+            e?.message || "Falha ao baixar dados do PC.",
+          );
+        } finally {
+          setOcupadoSync(false);
+        }
+      },
+    );
+  }
+
+  function handleDesvincular() {
+    confirmar(
+      "Desvincular aparelho",
+      "Deseja desconectar este aparelho do PC? Seus dados locais serão mantidos.",
+      async () => {
+        await desvincularDispositivo();
+        await carregar();
+      },
     );
   }
 
@@ -157,20 +267,16 @@ export default function TelaConfig() {
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
       {/* Sincronização PC <-> Android */}
       <View style={styles.card}>
-        <View style={[styles.cardHeader, { backgroundColor: "#1f2937" }]}>
+        <View style={[styles.cardHeaderRow, { backgroundColor: "#1f2937" }]}>
           <Text style={styles.cardHeaderWhite}>
             Sincronização com o PC (Wi-Fi)
           </Text>
+          {estaVinculado ? (
+            <Text style={styles.badgePerfil}>{usuarioPerfil || "ATIVO"}</Text>
+          ) : null}
         </View>
-        <View style={styles.cardBody}>
-          <Text style={styles.meta}>
-            Última sincronização: <Text style={styles.bold}>{ultimoSync}</Text>
-          </Text>
-          <Text style={styles.meta}>
-            Registros pendentes de envio:{" "}
-            <Text style={styles.bold}>{pendentes}</Text>
-          </Text>
 
+        <View style={styles.cardBody}>
           <Text style={styles.label}>Endereço do Servidor PHP no PC</Text>
           <TextInput
             style={styles.input}
@@ -180,22 +286,97 @@ export default function TelaConfig() {
             placeholder="http://192.168.0.72:8000"
           />
 
-          <Text style={styles.label}>Chave de Sincronização (Token)</Text>
-          <TextInput
-            style={styles.input}
-            value={tokenSync}
-            onChangeText={setTokenSync}
-            autoCapitalize="none"
-          />
+          {!estaVinculado ? (
+            <>
+              <Text style={styles.label}>Usuário do PC</Text>
+              <TextInput
+                style={styles.input}
+                value={loginPc}
+                onChangeText={setLoginPc}
+                autoCapitalize="none"
+                placeholder="Ex: antonio"
+              />
 
-          <View style={styles.btnRow}>
-            <Pressable style={styles.btnSec} onPress={handleSalvarRede}>
-              <Text style={styles.btnSecText}>Salvar Rede</Text>
-            </Pressable>
-            <Pressable style={styles.btnPrim} onPress={handleSincronizar}>
-              <Text style={styles.btnPrimText}>Sincronizar Agora</Text>
-            </Pressable>
-          </View>
+              <Text style={styles.label}>Senha do PC</Text>
+              <TextInput
+                style={styles.input}
+                value={senhaPc}
+                onChangeText={setSenhaPc}
+                secureTextEntry
+                placeholder="Senha do sistema PHP"
+              />
+
+              <Text style={styles.label}>Nome deste Aparelho</Text>
+              <TextInput
+                style={styles.input}
+                value={nomeDispositivo}
+                onChangeText={setNomeDispositivo}
+                placeholder="Ex: Celular Antonio"
+              />
+
+              <Pressable
+                style={[styles.btnPrim, { marginTop: 12 }]}
+                onPress={handleVincular}
+                disabled={ocupadoSync}
+              >
+                {ocupadoSync ? (
+                  <ActivityIndicator color="#fff" />
+                ) : (
+                  <Text style={styles.btnPrimText}>
+                    Vincular Aparelho ao PC
+                  </Text>
+                )}
+              </Pressable>
+            </>
+          ) : (
+            <>
+              <View style={styles.infoBox}>
+                <Text style={styles.meta}>
+                  Usuário vinculado:{" "}
+                  <Text style={styles.bold}>{usuarioNome || "Conectado"}</Text>
+                </Text>
+                <Text style={styles.meta}>
+                  Última sincronização:{" "}
+                  <Text style={styles.bold}>{ultimoSync}</Text>
+                </Text>
+                <Text style={styles.meta}>
+                  Registros pendentes de envio:{" "}
+                  <Text style={styles.bold}>{pendentes}</Text>
+                </Text>
+              </View>
+
+              <View style={styles.btnRow}>
+                <Pressable
+                  style={styles.btnSec}
+                  onPress={handleDesvincular}
+                  disabled={ocupadoSync}
+                >
+                  <Text style={styles.btnSecText}>Desvincular</Text>
+                </Pressable>
+                <Pressable
+                  style={styles.btnPrim}
+                  onPress={handleSincronizar}
+                  disabled={ocupadoSync}
+                >
+                  {ocupadoSync ? (
+                    <ActivityIndicator color="#fff" />
+                  ) : (
+                    <Text style={styles.btnPrimText}>Sincronizar Agora</Text>
+                  )}
+                </Pressable>
+              </View>
+
+              <Pressable
+                style={styles.btnOutlineWarn}
+                onPress={handleRestaurarDoPc}
+                disabled={ocupadoSync}
+              >
+                <Text style={styles.btnOutlineWarnText}>
+                  Baixar Tudo do PC (Substituir Local)
+                </Text>
+              </Pressable>
+            </>
+          )}
         </View>
       </View>
 
@@ -368,8 +549,25 @@ const styles = StyleSheet.create({
   },
   cardHeaderText: { fontWeight: "700", fontSize: 13, color: "#1f2937" },
   cardHeaderWhite: { fontWeight: "700", fontSize: 13, color: "#fff" },
+  badgePerfil: {
+    backgroundColor: "#198754",
+    color: "#fff",
+    fontSize: 10,
+    fontWeight: "700",
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
   totalBadge: { fontWeight: "700", fontSize: 13, color: "#198754" },
   cardBody: { padding: 12 },
+  infoBox: {
+    backgroundColor: "#f8f9fa",
+    borderRadius: 6,
+    padding: 10,
+    marginTop: 10,
+    borderWidth: 1,
+    borderColor: "#e5e7eb",
+  },
   row2: { flexDirection: "row", gap: 8 },
   meta: { fontSize: 12, color: "#4b5563", marginBottom: 4 },
   metaConta: { fontSize: 11, color: "#6b7280", marginTop: 1, marginBottom: 2 },
@@ -406,6 +604,20 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   btnSecText: { color: "#374151", fontWeight: "600", fontSize: 13 },
+  btnOutlineWarn: {
+    marginTop: 8,
+    borderWidth: 1,
+    borderColor: "#d97706",
+    backgroundColor: "#fffbeb",
+    paddingVertical: 9,
+    borderRadius: 8,
+    alignItems: "center",
+  },
+  btnOutlineWarnText: {
+    color: "#b45309",
+    fontWeight: "700",
+    fontSize: 12,
+  },
   bancoRow: {
     flexDirection: "row",
     justifyContent: "space-between",

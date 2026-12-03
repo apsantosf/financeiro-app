@@ -10,25 +10,36 @@ export default function TabsLayout() {
     return <Redirect href="/login" />;
   }
 
-  const paddingInferior = Math.max(insets.bottom, 12);
+  const paddingInferior = Math.max(insets.bottom, 8);
 
   return (
     <Tabs
       screenOptions={{
         tabBarActiveTintColor: "#198754",
         tabBarInactiveTintColor: "#6b7280",
+        tabBarLabelPosition: "below-icon",
         tabBarStyle: {
-          height: 58 + paddingInferior,
+          height: 66 + paddingInferior,
           paddingTop: 6,
           paddingBottom: paddingInferior,
           backgroundColor: "#ffffff",
           borderTopWidth: 1,
           borderTopColor: "#e5e7eb",
         },
+        tabBarItemStyle: {
+          paddingVertical: 2,
+          justifyContent: "center",
+        },
+        tabBarIconStyle: {
+          height: 24,
+          marginBottom: 0,
+        },
         tabBarLabelStyle: {
           fontSize: 11,
           fontWeight: "600",
+          lineHeight: 15,
           marginTop: 2,
+          marginBottom: 2,
         },
         headerStyle: { backgroundColor: "#1f2937" },
         headerTintColor: "#fff",
@@ -39,8 +50,8 @@ export default function TabsLayout() {
         name="index"
         options={{
           title: "Resumo",
-          tabBarIcon: ({ color, size }) => (
-            <Ionicons name="wallet-outline" size={size} color={color} />
+          tabBarIcon: ({ color }) => (
+            <Ionicons name="wallet-outline" size={22} color={color} />
           ),
         }}
       />
@@ -48,8 +59,8 @@ export default function TabsLayout() {
         name="diarias"
         options={{
           title: "Diárias",
-          tabBarIcon: ({ color, size }) => (
-            <Ionicons name="receipt-outline" size={size} color={color} />
+          tabBarIcon: ({ color }) => (
+            <Ionicons name="receipt-outline" size={22} color={color} />
           ),
         }}
       />
@@ -57,8 +68,8 @@ export default function TabsLayout() {
         name="cartoes"
         options={{
           title: "Cartões",
-          tabBarIcon: ({ color, size }) => (
-            <Ionicons name="card-outline" size={size} color={color} />
+          tabBarIcon: ({ color }) => (
+            <Ionicons name="card-outline" size={22} color={color} />
           ),
         }}
       />
@@ -67,8 +78,8 @@ export default function TabsLayout() {
         options={{
           title: "Sync / Config",
           tabBarLabel: "Config",
-          tabBarIcon: ({ color, size }) => (
-            <Ionicons name="sync-outline" size={size} color={color} />
+          tabBarIcon: ({ color }) => (
+            <Ionicons name="sync-outline" size={22} color={color} />
           ),
         }}
       />
