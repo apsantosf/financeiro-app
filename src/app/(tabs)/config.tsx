@@ -1,3 +1,5 @@
+//   src/app/(tabs)/config.tsx
+
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useState } from "react";
 import {
@@ -16,7 +18,13 @@ import {
   lerBanco,
   setConfig,
 } from "../../database/db";
-import { alterarSenha, marcarDesbloqueado } from "../../services/authService";
+import {
+  alterarSenha,
+  getTimeoutBloqueioMin,
+  marcarDesbloqueado,
+  OPCOES_TIMEOUT_MIN,
+  setTimeoutBloqueioMin,
+} from "../../services/authService";
 import {
   excluirContaBancaria,
   listarContasBancarias,
@@ -59,9 +67,10 @@ export default function TelaConfig() {
   const [bancoConta, setBancoConta] = useState("");
   const [bancoLimite, setBancoLimite] = useState("");
 
-  // Senha única
+  // Segurança (Senha única + tempo de bloqueio)
   const [senhaAtual, setSenhaAtual] = useState("");
   const [novaSenha, setNovaSenha] = useState("");
+  const [timeoutMin, setTimeoutMin] = useState<number>(15);
 
   const carregar = useCallback(async () => {
     const defaultUrl =
@@ -69,15 +78,17 @@ export default function TelaConfig() {
         ? "http://localhost:8000"
         : "http://192.168.0.72:8000";
 
-    const [u, t, uNome, uPerf, ult, listaContas, banco] = await Promise.all([
-      getConfig("pc_url", defaultUrl),
-      getConfig("sync_token", ""),
-      getConfig("sync_usuario_nome", ""),
-      getConfig("sync_usuario_perfil", ""),
-      getConfig("ultimo_sync", "Nunca sincronizado"),
-      listarContasBancarias(),
-      lerBanco(),
-    ]);
+    const [u, t, uNome, uPerf, ult, listaContas, banco, tMin] =
+      await Promise.all([
+        getConfig("pc_url", defaultUrl),
+        getConfig("sync_token", ""),
+        getConfig("sync_usuario_nome", ""),
+        getConfig("sync_usuario_perfil", ""),
+        getConfig("ultimo_sync", "Nunca sincronizado"),
+        listarContasBancarias(),
+        lerBanco(),
+        getTimeoutBloqueioMin(),
+      ]);
 
     setUrlPc(u);
     setTokenSync(t === "fin_sync_2026" ? "" : t);
@@ -85,6 +96,7 @@ export default function TelaConfig() {
     setUsuarioPerfil(uPerf);
     setUltimoSync(ult);
     setContas(listaContas);
+    setTimeoutMin(tMin);
 
     const qtdPend =
       banco.contas_bancarias.filter((x) => x.pendente_sync === 1).length +
@@ -106,7 +118,7 @@ export default function TelaConfig() {
 
   async function handleVincular() {
     if (!loginPc.trim() || !senhaPc) {
-      avisar("Atenção", "Informe o usuário e a senha cadastrados no PC.");
+      avisar("Atenção", "Informe o usuário e a senha do sistema financeiro.");
       return;
     }
     setOcupadoSync(true);
@@ -258,6 +270,11 @@ export default function TelaConfig() {
     }
   }
 
+  async function handleAlterarTimeout(min: number) {
+    await setTimeoutBloqueioMin(min);
+    setTimeoutMin(min);
+  }
+
   const totalCheque = contas.reduce(
     (acc, c) => acc + c.limite_cheque_especial,
     0,
@@ -288,22 +305,22 @@ export default function TelaConfig() {
 
           {!estaVinculado ? (
             <>
-              <Text style={styles.label}>Usuário do PC</Text>
+              <Text style={styles.label}>Usuário do Sistema</Text>
               <TextInput
                 style={styles.input}
                 value={loginPc}
                 onChangeText={setLoginPc}
                 autoCapitalize="none"
-                placeholder="Ex: antonio"
+                placeholder="Usuário de login do sistema financeiro"
               />
 
-              <Text style={styles.label}>Senha do PC</Text>
+              <Text style={styles.label}>Senha do Sistema</Text>
               <TextInput
                 style={styles.input}
                 value={senhaPc}
                 onChangeText={setSenhaPc}
                 secureTextEntry
-                placeholder="Senha do sistema PHP"
+                placeholder="Senha de login do sistema financeiro"
               />
 
               <Text style={styles.label}>Nome deste Aparelho</Text>
@@ -477,12 +494,47 @@ export default function TelaConfig() {
         </View>
       </View>
 
-      {/* Senha Única */}
+      {/* Segurança (Bloqueio Automático + Senha Única) */}
       <View style={styles.card}>
         <View style={styles.cardHeader}>
           <Text style={styles.cardHeaderText}>Segurança (Senha Única)</Text>
         </View>
         <View style={styles.cardBody}>
+          <Text style={[styles.label, { marginTop: 0 }]}>
+            Bloqueio Automático por Inatividade
+          </Text>
+          <Text style={styles.helperText}>
+            Bloqueia o app se ficar parado ou em segundo plano. Salvo apenas
+            neste aparelho.
+          </Text>
+          <View style={styles.timeoutGrid}>
+            {OPCOES_TIMEOUT_MIN.map((min) => {
+              const selecionado = timeoutMin === min;
+              const rotulo = min === 0 ? "Desativado" : `${min} min`;
+              return (
+                <Pressable
+                  key={min}
+                  style={[
+                    styles.timeoutChip,
+                    selecionado && styles.timeoutChipAtivo,
+                  ]}
+                  onPress={() => handleAlterarTimeout(min)}
+                >
+                  <Text
+                    style={[
+                      styles.timeoutChipText,
+                      selecionado && styles.timeoutChipTextAtivo,
+                    ]}
+                  >
+                    {rotulo}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          <View style={styles.divider} />
+
           <Text style={styles.label}>Senha Atual</Text>
           <TextInput
             style={styles.input}
@@ -578,6 +630,41 @@ const styles = StyleSheet.create({
     color: "#374151",
     marginTop: 8,
     marginBottom: 4,
+  },
+  helperText: {
+    fontSize: 11,
+    color: "#6b7280",
+    marginBottom: 8,
+  },
+  timeoutGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  timeoutChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: "#cbd5e1",
+    backgroundColor: "#f8f9fa",
+  },
+  timeoutChipAtivo: {
+    backgroundColor: "#198754",
+    borderColor: "#198754",
+  },
+  timeoutChipText: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: "#374151",
+  },
+  timeoutChipTextAtivo: {
+    color: "#fff",
+  },
+  divider: {
+    height: 1,
+    backgroundColor: "#e5e7eb",
+    marginVertical: 12,
   },
   input: {
     borderWidth: 1,

@@ -1,11 +1,15 @@
+//   src/app(tabs)/_layout.tsx
+
 import { Ionicons } from "@expo/vector-icons";
 import Constants from "expo-constants";
 import { Redirect, Tabs } from "expo-router";
 import { Text } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import appConfig from "../../../app.json";
 import { estaDesbloqueado } from "../../services/authService";
 
-const VERSAO_APP = Constants.expoConfig?.version ?? "1.0.0";
+const VERSAO_APP =
+  appConfig.expo.version ?? Constants.expoConfig?.version ?? "1.0.0";
 
 export default function TabsLayout() {
   const insets = useSafeAreaInsets();

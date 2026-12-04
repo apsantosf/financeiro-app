@@ -1,9 +1,116 @@
-import { Stack } from "expo-router";
-import { Platform, StyleSheet, View } from "react-native";
+//   src/app/_layout.tsx
+
+import { Stack, usePathname, useRouter } from "expo-router";
+import { useEffect, useRef } from "react";
+import { AppState, Platform, StyleSheet, View } from "react-native";
+import {
+  estaDesbloqueado,
+  getTimeoutBloqueioMin,
+  getUltimaAtividade,
+  inscreverTimeoutBloqueio,
+  marcarDesbloqueado,
+  registrarAtividade,
+} from "../services/authService";
 
 export default function RootLayout() {
+  const router = useRouter();
+  const pathname = usePathname();
+
+  const routerRef = useRef(router);
+  const pathnameRef = useRef(pathname);
+  const timeoutMinRef = useRef<number>(15);
+
+  routerRef.current = router;
+  pathnameRef.current = pathname;
+
+  useEffect(() => {
+    let ativo = true;
+
+    getTimeoutBloqueioMin().then((min) => {
+      if (ativo) {
+        timeoutMinRef.current = min;
+      }
+    });
+
+    const cancelarInscricao = inscreverTimeoutBloqueio((min) => {
+      timeoutMinRef.current = min;
+    });
+
+    function verificarBloqueio() {
+      const limiteMin = timeoutMinRef.current;
+      if (limiteMin <= 0) return;
+      if (!estaDesbloqueado()) return;
+      if (pathnameRef.current === "/login" || pathnameRef.current === "/") {
+        return;
+      }
+
+      const limiteMs = limiteMin * 60 * 1000;
+      if (Date.now() - getUltimaAtividade() >= limiteMs) {
+        marcarDesbloqueado(false);
+        routerRef.current.replace("/login");
+      }
+    }
+
+    // Checagem periódica (cobre tela aberta sem atividade)
+    const intervalo = setInterval(verificarBloqueio, 5000);
+
+    // Retorno de segundo plano no Android/iOS (estilo app de banco)
+    const subAppState = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        verificarBloqueio();
+      }
+    });
+
+    // Atividade e troca de aba no navegador (Web)
+    let removerWebListeners: (() => void) | undefined;
+    if (Platform.OS === "web" && typeof window !== "undefined") {
+      const eventos = [
+        "mousemove",
+        "mousedown",
+        "keydown",
+        "scroll",
+        "touchstart",
+      ] as const;
+
+      const onAtividade = () => registrarAtividade();
+      const onVisibilidade = () => {
+        if (document.visibilityState === "visible") {
+          verificarBloqueio();
+        }
+      };
+
+      eventos.forEach((ev) => {
+        window.addEventListener(ev, onAtividade, { passive: true });
+      });
+      document.addEventListener("visibilitychange", onVisibilidade);
+
+      removerWebListeners = () => {
+        eventos.forEach((ev) => {
+          window.removeEventListener(ev, onAtividade);
+        });
+        document.removeEventListener("visibilitychange", onVisibilidade);
+      };
+    }
+
+    return () => {
+      ativo = false;
+      cancelarInscricao();
+      clearInterval(intervalo);
+      subAppState.remove();
+      if (removerWebListeners) {
+        removerWebListeners();
+      }
+    };
+  }, []);
+
   return (
-    <View style={styles.outer}>
+    <View
+      style={styles.outer}
+      onStartShouldSetResponderCapture={() => {
+        registrarAtividade();
+        return false;
+      }}
+    >
       <View style={styles.phoneFrame}>
         <Stack screenOptions={{ headerShown: false }}>
           <Stack.Screen name="login" />

@@ -1,3 +1,5 @@
+//    src/services/syncServices.ts
+
 import { getConfig, lerBanco, salvarBanco, setConfig } from "../database/db";
 
 export interface ResultadoVinculo {

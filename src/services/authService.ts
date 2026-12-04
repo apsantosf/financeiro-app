@@ -1,10 +1,22 @@
+//   src/services/authService.ts
+
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Crypto from "expo-crypto";
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 
 const KEY_SENHA_HASH = "financeiro_senha_unica_hash";
+const KEY_TIMEOUT_MIN = "financeiro_timeout_bloqueio_min";
 const SALT_LOCAL = "fin_android_v1_salt_";
+
+export const OPCOES_TIMEOUT_MIN = [1, 5, 15, 30, 60, 0] as const;
+
+type TimeoutListener = (minutos: number) => void;
+const timeoutListeners = new Set<TimeoutListener>();
+
+let sessaoDesbloqueada = false;
+let ultimaAtividadeMs = Date.now();
+let ultimoRegistroMs = 0;
 
 async function lerSeguro(chave: string): Promise<string | null> {
   if (Platform.OS === "web") {
@@ -70,12 +82,50 @@ export async function alterarSenha(
   await definirSenha(novaSenha);
 }
 
-let sessaoDesbloqueada = false;
-
 export function estaDesbloqueado(): boolean {
   return sessaoDesbloqueada;
 }
 
 export function marcarDesbloqueado(valor: boolean): void {
   sessaoDesbloqueada = valor;
+  if (valor) {
+    ultimaAtividadeMs = Date.now();
+    ultimoRegistroMs = ultimaAtividadeMs;
+  }
+}
+
+export function registrarAtividade(): void {
+  const agora = Date.now();
+  if (agora - ultimoRegistroMs < 1000) return;
+  ultimoRegistroMs = agora;
+  ultimaAtividadeMs = agora;
+}
+
+export function getUltimaAtividade(): number {
+  return ultimaAtividadeMs;
+}
+
+export async function getTimeoutBloqueioMin(): Promise<number> {
+  const raw = await AsyncStorage.getItem(KEY_TIMEOUT_MIN);
+  if (raw === null) return 15;
+  const parsed = Number(raw);
+  if (Number.isNaN(parsed) || parsed < 0) return 15;
+  return parsed;
+}
+
+export async function setTimeoutBloqueioMin(minutos: number): Promise<void> {
+  const valor = Math.max(0, Math.floor(minutos));
+  await AsyncStorage.setItem(KEY_TIMEOUT_MIN, String(valor));
+  ultimaAtividadeMs = Date.now();
+  ultimoRegistroMs = ultimaAtividadeMs;
+  timeoutListeners.forEach((cb) => cb(valor));
+}
+
+export function inscreverTimeoutBloqueio(
+  listener: TimeoutListener,
+): () => void {
+  timeoutListeners.add(listener);
+  return () => {
+    timeoutListeners.delete(listener);
+  };
 }

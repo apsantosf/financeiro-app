@@ -1,3 +1,5 @@
+//   src/utils/ui.ts
+
 import { Alert, Platform } from "react-native";
 
 export function brl(valor: number): string {

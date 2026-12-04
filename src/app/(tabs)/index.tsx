@@ -1,3 +1,5 @@
+//   src/app(tabs)/index.tsx
+
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useState } from "react";
 import {

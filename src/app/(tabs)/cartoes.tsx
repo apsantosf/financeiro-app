@@ -1,32 +1,34 @@
+//   src/app(tabs)/cartoes.tsx
+
 import { useFocusEffect } from "expo-router";
 import { useCallback, useState } from "react";
 import {
-    Modal,
-    Pressable,
-    ScrollView,
-    StyleSheet,
-    Text,
-    TextInput,
-    View,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
 } from "react-native";
 import { CartaoCredito } from "../../database/db";
 import {
-    competenciaHoje,
-    deslocarCompetencia,
-    hojeIso,
-    mesEstaFechado,
-    tituloCompetencia,
+  competenciaHoje,
+  deslocarCompetencia,
+  hojeIso,
+  mesEstaFechado,
+  tituloCompetencia,
 } from "../../services/calendarioHelper";
 import {
-    alternarConciliacaoParcela,
-    estornarCompraCartao,
-    listarCartoes,
-    registrarCompraCartao,
-    salvarCartao,
+  alternarConciliacaoParcela,
+  estornarCompraCartao,
+  listarCartoes,
+  registrarCompraCartao,
+  salvarCartao,
 } from "../../services/cartaoService";
 import {
-    getDadosMes,
-    ParcelaDetalhada,
+  getDadosMes,
+  ParcelaDetalhada,
 } from "../../services/financeiroService";
 import { avisar, brl, confirmar, parseValorBR } from "../../utils/ui";
 

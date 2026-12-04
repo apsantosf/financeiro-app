@@ -1,3 +1,5 @@
+//   src/app(tabs)/diarias.tsx
+
 import { useFocusEffect } from "expo-router";
 import { useCallback, useState } from "react";
 import {
