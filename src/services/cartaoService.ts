@@ -1,4 +1,4 @@
-//   src/services/cartaoService.ts
+// src/services/cartaoService.ts
 
 import {
   agoraIso,
@@ -9,6 +9,18 @@ import {
   salvarBanco,
 } from "../database/db";
 import { deslocarCompetencia } from "./calendarioHelper";
+
+function getContaPadraoUuid(banco: BancoLocal): string | null {
+  const ativas = banco.contas_bancarias
+    .filter((c) => !c.excluido_em)
+    .sort((a, b) => {
+      const pA = a.eh_padrao === 1 ? 1 : 0;
+      const pB = b.eh_padrao === 1 ? 1 : 0;
+      if (pB !== pA) return pB - pA;
+      return a.nome.localeCompare(b.nome, "pt-BR");
+    });
+  return ativas.length > 0 ? ativas[0].sync_uuid : null;
+}
 
 export function calcularCompetenciaInicial(
   dataCompra: string,
@@ -60,6 +72,7 @@ export function sincronizarFaturaNoBanco(
     return;
   }
 
+  const contaPadraoUuid = getContaPadraoUuid(banco);
   const [ano, mes] = competencia.split("-").map(Number);
   const ultimoDia = new Date(ano, mes, 0).getDate();
   const diaVenc = Math.min(cartao.dia_vencimento, ultimoDia);
@@ -75,6 +88,8 @@ export function sincronizarFaturaNoBanco(
       periodo,
       descricao,
       data_vencimento: dataVenc,
+      conta_sync_uuid:
+        banco.lancamentos[idxExistente].conta_sync_uuid ?? contaPadraoUuid,
       atualizado_em: agora,
       pendente_sync: 1,
     };
@@ -93,6 +108,10 @@ export function sincronizarFaturaNoBanco(
       data_agendamento: null,
       data_vencimento: dataVenc,
       cartao_sync_uuid: cartaoSyncUuid,
+      conta_sync_uuid: contaPadraoUuid,
+      eh_transferencia: 0,
+      transferencia_uuid: null,
+      observacao: null,
       atualizado_em: agora,
       pendente_sync: 1,
     });

@@ -1,4 +1,4 @@
-//   src/app/(tabs)/config.tsx
+// src/app/(tabs)/config.tsx
 
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useState } from "react";
@@ -38,6 +38,16 @@ import {
 } from "../../services/syncService";
 import { avisar, brl, confirmar, parseValorBR } from "../../utils/ui";
 
+function parseSaldoBR(valor: string): number {
+  const limpo = valor.trim().replace(/R\$/gi, "").replace(/\s+/g, "");
+  if (!limpo) return 0;
+  const norm = limpo.includes(",")
+    ? limpo.replace(/\./g, "").replace(",", ".")
+    : limpo;
+  const num = Number(norm);
+  return Number.isFinite(num) ? Math.round(num * 100) / 100 : 0;
+}
+
 export default function TelaConfig() {
   const router = useRouter();
 
@@ -66,6 +76,8 @@ export default function TelaConfig() {
   const [bancoAgencia, setBancoAgencia] = useState("");
   const [bancoConta, setBancoConta] = useState("");
   const [bancoLimite, setBancoLimite] = useState("");
+  const [bancoSaldoInicial, setBancoSaldoInicial] = useState("");
+  const [bancoPadrao, setBancoPadrao] = useState(false);
 
   // Segurança (Senha única + tempo de bloqueio)
   const [senhaAtual, setSenhaAtual] = useState("");
@@ -213,6 +225,8 @@ export default function TelaConfig() {
     setBancoAgencia("");
     setBancoConta("");
     setBancoLimite("");
+    setBancoSaldoInicial("");
+    setBancoPadrao(false);
   }
 
   function iniciarEdicaoBanco(c: ContaBancaria) {
@@ -221,6 +235,12 @@ export default function TelaConfig() {
     setBancoAgencia(c.agencia ?? "");
     setBancoConta(c.conta_corrente ?? "");
     setBancoLimite(c.limite_cheque_especial.toFixed(2).replace(".", ","));
+    setBancoSaldoInicial(
+      Number(c.saldo_inicial ?? 0)
+        .toFixed(2)
+        .replace(".", ","),
+    );
+    setBancoPadrao(c.eh_padrao === 1);
   }
 
   async function handleSalvarBanco() {
@@ -231,6 +251,8 @@ export default function TelaConfig() {
         agencia: bancoAgencia,
         conta_corrente: bancoConta,
         limite_cheque_especial: parseValorBR(bancoLimite),
+        saldo_inicial: parseSaldoBR(bancoSaldoInicial),
+        eh_padrao: bancoPadrao ? 1 : 0,
       });
       limparFormBanco();
       await carregar();
@@ -252,9 +274,13 @@ export default function TelaConfig() {
       "Remover conta bancária",
       `Deseja remover "${rotulo}" (limite ${brl(c.limite_cheque_especial)})?`,
       async () => {
-        await excluirContaBancaria(c.sync_uuid);
-        if (editContaUuid === c.sync_uuid) limparFormBanco();
-        await carregar();
+        try {
+          await excluirContaBancaria(c.sync_uuid);
+          if (editContaUuid === c.sync_uuid) limparFormBanco();
+          await carregar();
+        } catch (e: any) {
+          avisar("Atenção", e?.message || "Não foi possível remover a conta.");
+        }
       },
     );
   }
@@ -433,14 +459,46 @@ export default function TelaConfig() {
             </View>
           </View>
 
-          <Text style={styles.label}>Limite Cheque Especial (R$)</Text>
-          <TextInput
-            style={styles.input}
-            value={bancoLimite}
-            onChangeText={setBancoLimite}
-            keyboardType="decimal-pad"
-            placeholder="Ex: 2000,00"
-          />
+          <View style={styles.row2}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.label}>Limite Cheque (R$)</Text>
+              <TextInput
+                style={styles.input}
+                value={bancoLimite}
+                onChangeText={setBancoLimite}
+                keyboardType="decimal-pad"
+                placeholder="0,00"
+              />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.label}>Saldo Inicial (R$)</Text>
+              <TextInput
+                style={styles.input}
+                value={bancoSaldoInicial}
+                onChangeText={setBancoSaldoInicial}
+                keyboardType="numbers-and-punctuation"
+                placeholder="0,00"
+              />
+            </View>
+          </View>
+
+          <Pressable
+            style={[
+              styles.padraoToggle,
+              bancoPadrao && styles.padraoToggleAtivo,
+            ]}
+            onPress={() => setBancoPadrao((v) => !v)}
+          >
+            <Text
+              style={[
+                styles.padraoToggleText,
+                bancoPadrao && styles.padraoToggleTextAtivo,
+              ]}
+            >
+              {bancoPadrao ? "☑" : "☐"} Conta padrão da tela inicial (Contas a
+              Pagar/Receber)
+            </Text>
+          </Pressable>
 
           <View style={styles.btnRow}>
             {editContaUuid ? (
@@ -470,11 +528,25 @@ export default function TelaConfig() {
                 return (
                   <View key={c.sync_uuid} style={styles.bancoRow}>
                     <View style={{ flex: 1, paddingRight: 8 }}>
-                      <Text style={styles.bold}>{c.nome}</Text>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 6,
+                        }}
+                      >
+                        <Text style={styles.bold}>{c.nome}</Text>
+                        {c.eh_padrao === 1 ? (
+                          <View style={styles.badgePadrao}>
+                            <Text style={styles.badgePadraoText}>Padrão</Text>
+                          </View>
+                        ) : null}
+                      </View>
                       {infoConta ? (
                         <Text style={styles.metaConta}>{infoConta}</Text>
                       ) : null}
                       <Text style={styles.meta}>
+                        Saldo ini.: {brl(Number(c.saldo_inicial ?? 0))} •
                         Limite: {brl(c.limite_cheque_especial)}
                       </Text>
                     </View>
@@ -482,9 +554,11 @@ export default function TelaConfig() {
                       <Pressable onPress={() => iniciarEdicaoBanco(c)}>
                         <Text style={styles.linkEdit}>Editar</Text>
                       </Pressable>
-                      <Pressable onPress={() => handleExcluirBanco(c)}>
-                        <Text style={styles.linkDel}>Excluir</Text>
-                      </Pressable>
+                      {c.eh_padrao !== 1 ? (
+                        <Pressable onPress={() => handleExcluirBanco(c)}>
+                          <Text style={styles.linkDel}>Excluir</Text>
+                        </Pressable>
+                      ) : null}
                     </View>
                   </View>
                 );
@@ -636,6 +710,28 @@ const styles = StyleSheet.create({
     color: "#6b7280",
     marginBottom: 8,
   },
+  padraoToggle: {
+    marginTop: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: "#cbd5e1",
+    backgroundColor: "#f8f9fa",
+  },
+  padraoToggleAtivo: {
+    borderColor: "#0d6efd",
+    backgroundColor: "#e7f1ff",
+  },
+  padraoToggleText: { fontSize: 12, color: "#374151", fontWeight: "600" },
+  padraoToggleTextAtivo: { color: "#084298" },
+  badgePadrao: {
+    backgroundColor: "#0d6efd",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 99,
+  },
+  badgePadraoText: { color: "#fff", fontSize: 10, fontWeight: "700" },
   timeoutGrid: {
     flexDirection: "row",
     flexWrap: "wrap",

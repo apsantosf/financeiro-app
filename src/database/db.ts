@@ -1,4 +1,4 @@
-//   src/database/db.ts
+// src/database/db.ts
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Crypto from "expo-crypto";
@@ -9,6 +9,8 @@ export interface ContaBancaria {
   agencia?: string;
   conta_corrente?: string;
   limite_cheque_especial: number;
+  saldo_inicial: number;
+  eh_padrao: number; // 1 ou 0
   excluido_em?: string | null;
   atualizado_em: string;
   pendente_sync: number;
@@ -39,6 +41,10 @@ export interface Lancamento {
   data_agendamento: string | null;
   data_vencimento: string | null;
   cartao_sync_uuid: string | null;
+  conta_sync_uuid: string | null;
+  eh_transferencia: number; // 1 ou 0
+  transferencia_uuid: string | null;
+  observacao: string | null;
   atualizado_em: string;
   pendente_sync: number;
 }
@@ -49,6 +55,7 @@ export interface DespesaDiaria {
   data_gasto: string; // YYYY-MM-DD
   descricao: string;
   valor: number;
+  conta_sync_uuid: string | null;
   excluido_em: string | null;
   atualizado_em: string;
   pendente_sync: number;
@@ -121,11 +128,45 @@ export async function lerBanco(): Promise<BancoLocal> {
   if (!raw) return { ...BANCO_VAZIO };
   try {
     const parsed = JSON.parse(raw);
+
+    const contas_bancarias: ContaBancaria[] = (
+      parsed.contas_bancarias ?? []
+    ).map((c: any) => ({
+      ...c,
+      limite_cheque_especial: Number(c.limite_cheque_especial ?? 0),
+      saldo_inicial: Number(c.saldo_inicial ?? 0),
+      eh_padrao: Number(c.eh_padrao ?? 0),
+      pendente_sync: Number(c.pendente_sync ?? 0),
+    }));
+
+    const lancamentos: Lancamento[] = (parsed.lancamentos ?? []).map(
+      (l: any) => ({
+        ...l,
+        valor: Number(l.valor ?? 0),
+        cartao_sync_uuid: l.cartao_sync_uuid ?? null,
+        conta_sync_uuid: l.conta_sync_uuid ?? null,
+        eh_transferencia: Number(l.eh_transferencia ?? 0),
+        transferencia_uuid: l.transferencia_uuid ?? null,
+        observacao: l.observacao ?? null,
+        pendente_sync: Number(l.pendente_sync ?? 0),
+      }),
+    );
+
+    const despesas_diarias: DespesaDiaria[] = (
+      parsed.despesas_diarias ?? []
+    ).map((d: any) => ({
+      ...d,
+      valor: Number(d.valor ?? 0),
+      conta_sync_uuid: d.conta_sync_uuid ?? null,
+      excluido_em: d.excluido_em ?? null,
+      pendente_sync: Number(d.pendente_sync ?? 0),
+    }));
+
     return {
-      contas_bancarias: parsed.contas_bancarias ?? [],
+      contas_bancarias,
       cartoes_credito: parsed.cartoes_credito ?? [],
-      lancamentos: parsed.lancamentos ?? [],
-      despesas_diarias: parsed.despesas_diarias ?? [],
+      lancamentos,
+      despesas_diarias,
       compras_cartao: parsed.compras_cartao ?? [],
       parcelas_cartao: parsed.parcelas_cartao ?? [],
     };

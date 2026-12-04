@@ -1,4 +1,4 @@
-//   src/app(tabs)/index.tsx
+// src/app/(tabs)/index.tsx
 
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useState } from "react";
@@ -26,6 +26,7 @@ import {
   estornarLancamento,
   getDadosMes,
   salvarLancamento,
+  transferirEntreBancos,
 } from "../../services/financeiroService";
 import { avisar, brl, parseValorBR } from "../../utils/ui";
 
@@ -36,6 +37,12 @@ function normalizarDataIso(texto: string): string | null {
   const m = limpo.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
   if (m) return `${m[3]}-${m[2]}-${m[1]}`;
   return null;
+}
+
+function hojeBr(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
 }
 
 function formatarDataCurta(iso: string | null): string {
@@ -72,6 +79,14 @@ export default function TelaResumo() {
     "UNICO" | "PARCELADO" | "INDETERMINADO"
   >("UNICO");
   const [qtdMeses, setQtdMeses] = useState("2");
+
+  // Modal Transferência entre Bancos
+  const [modalTransf, setModalTransf] = useState(false);
+  const [trOrigemUuid, setTrOrigemUuid] = useState("");
+  const [trDestinoUuid, setTrDestinoUuid] = useState("");
+  const [trValorTxt, setTrValorTxt] = useState("");
+  const [trDataTxt, setTrDataTxt] = useState(hojeBr());
+  const [trObs, setTrObs] = useState("");
 
   // Modal Alterar Status
   const [itemStatus, setItemStatus] = useState<Lancamento | null>(null);
@@ -111,6 +126,50 @@ export default function TelaResumo() {
     setFrequencia("UNICO");
     setQtdMeses("2");
     setModalNovo(true);
+  }
+
+  function abrirModalTransferencia() {
+    const contas = dados?.resumoBancos.todasContas ?? [];
+    if (contas.length < 2) {
+      avisar("Bancos", "Cadastre ao menos 2 bancos ativos para transferir.");
+      return;
+    }
+    const orig = dados?.contaPadrao?.sync_uuid ?? contas[0].sync_uuid;
+    const dest =
+      contas.find((c) => c.sync_uuid !== orig)?.sync_uuid ??
+      contas[1].sync_uuid;
+    setTrOrigemUuid(orig);
+    setTrDestinoUuid(dest);
+    setTrValorTxt("");
+    setTrDataTxt(hojeBr());
+    setTrObs("");
+    setModalTransf(true);
+  }
+
+  async function handleConfirmarTransferencia() {
+    try {
+      const valor = parseValorBR(trValorTxt);
+      const dataIso = normalizarDataIso(trDataTxt);
+      if (!dataIso) {
+        avisar("Data inválida", "Use o formato DD/MM/AAAA ou AAAA-MM-DD.");
+        return;
+      }
+      await transferirEntreBancos({
+        conta_origem_uuid: trOrigemUuid,
+        conta_destino_uuid: trDestinoUuid,
+        valor,
+        data_transferencia: dataIso,
+        observacao: trObs,
+      });
+      setModalTransf(false);
+      await carregar();
+      avisar("Sucesso", "Transferência registrada entre os dois bancos.");
+    } catch (e: any) {
+      avisar(
+        "Erro",
+        e?.message || "Não foi possível realizar a transferência.",
+      );
+    }
   }
 
   function handleMudarVencNovo(txt: string) {
@@ -156,6 +215,7 @@ export default function TelaResumo() {
         qtd_meses: Number(qtdMeses) || 2,
         data_agendamento: agendIso,
         data_vencimento: vencIso,
+        conta_sync_uuid: dados?.contaPadrao?.sync_uuid ?? null,
       });
       setModalNovo(false);
       await carregar();
@@ -165,7 +225,7 @@ export default function TelaResumo() {
   }
 
   function abrirModalStatus(item: Lancamento) {
-    if (fechado) return;
+    if (fechado || item.eh_transferencia === 1) return;
     setItemStatus(item);
     setStStatus(item.status);
     setStAgend(item.data_agendamento ?? "");
@@ -278,6 +338,7 @@ export default function TelaResumo() {
     );
   }
 
+  const nomePadrao = dados?.contaPadrao?.nome ?? "Principal";
   const despP1 =
     dados?.lancamentos.filter(
       (l) => l.tipo === "DESPESA" && l.periodo === "ATE_25",
@@ -287,6 +348,13 @@ export default function TelaResumo() {
       (l) => l.tipo === "DESPESA" && l.periodo === "APOS_25",
     ) ?? [];
   const receitas = dados?.lancamentos.filter((l) => l.tipo === "RECEITA") ?? [];
+  const transferencias = dados?.transferencias ?? [];
+
+  const transfEstornadas = new Set(
+    transferencias
+      .filter((t) => t.valor < 0 && t.transferencia_uuid)
+      .map((t) => t.transferencia_uuid as string),
+  );
 
   return (
     <View style={styles.screen}>
@@ -300,7 +368,9 @@ export default function TelaResumo() {
         </Pressable>
 
         <View style={styles.navCenter}>
-          <Text style={styles.navTitle}>{tituloCompetencia(comp)}</Text>
+          <Text style={styles.navTitle}>
+            {tituloCompetencia(comp)} ({nomePadrao})
+          </Text>
           {comp !== competenciaHoje() ? (
             <Pressable onPress={() => setComp(competenciaHoje())}>
               <Text style={styles.hojeLink}>Voltar para Hoje</Text>
@@ -327,7 +397,9 @@ export default function TelaResumo() {
             </View>
           ) : (
             <Pressable style={styles.btnNovo} onPress={abrirNovoLancamento}>
-              <Text style={styles.btnNovoText}>+ Novo Lançamento</Text>
+              <Text style={styles.btnNovoText}>
+                + Novo Lançamento ({nomePadrao})
+              </Text>
             </Pressable>
           )}
         </View>
@@ -352,7 +424,9 @@ export default function TelaResumo() {
             {/* Resumo do Mês */}
             <View style={styles.card}>
               <View style={[styles.cardHeader, { backgroundColor: "#1f2937" }]}>
-                <Text style={styles.cardHeaderWhite}>Resumo do Mês</Text>
+                <Text style={styles.cardHeaderWhite}>
+                  Resumo do Mês ({nomePadrao})
+                </Text>
               </View>
               <View style={styles.cardBody}>
                 <View style={styles.resumoRowDestaque}>
@@ -390,6 +464,25 @@ export default function TelaResumo() {
                   {brl(dados.resumo.desp_agendado)} • Pend:{" "}
                   {brl(dados.resumo.desp_pendente)}
                 </Text>
+
+                {Math.abs(dados.totais.transferencia_liquido) > 0.001 ? (
+                  <View style={[styles.resumoRow, { marginTop: 6 }]}>
+                    <Text style={[styles.bold, { color: "#0d6efd" }]}>
+                      Transferências (Líq.)
+                    </Text>
+                    <Text
+                      style={[
+                        styles.bold,
+                        dados.totais.transferencia_liquido < 0
+                          ? styles.neg
+                          : styles.pos,
+                      ]}
+                    >
+                      {dados.totais.transferencia_liquido >= 0 ? "+" : "-"}
+                      {brl(Math.abs(dados.totais.transferencia_liquido))}
+                    </Text>
+                  </View>
+                ) : null}
 
                 <View style={styles.divider} />
                 <View style={styles.resumoRow}>
@@ -442,7 +535,9 @@ export default function TelaResumo() {
                   },
                 ]}
               >
-                <Text style={styles.cardHeaderWhite}>Cheque Especial</Text>
+                <Text style={styles.cardHeaderWhite}>
+                  Cheque Especial ({nomePadrao})
+                </Text>
               </View>
               <View style={styles.cardBody}>
                 <View style={styles.resumoRow}>
@@ -481,6 +576,111 @@ export default function TelaResumo() {
                     </Text>
                   </View>
                 ) : null}
+              </View>
+            </View>
+
+            {/* Card: Saldo Soma dos Bancos */}
+            <View style={[styles.card, { borderColor: "#0d6efd" }]}>
+              <View style={[styles.cardHeader, styles.bancosHeader]}>
+                <Text style={styles.cardHeaderWhite}>
+                  Saldo Soma dos Bancos
+                </Text>
+                {!fechado && dados.resumoBancos.todasContas.length >= 2 ? (
+                  <Pressable
+                    style={styles.btnTransferirHeader}
+                    onPress={abrirModalTransferencia}
+                  >
+                    <Text style={styles.btnTransferirHeaderText}>
+                      ⇄ Transferir
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+              <View style={styles.cardBody}>
+                <View style={styles.consolidadoRow}>
+                  <Text style={styles.mutedBold}>Consolidado (PG):</Text>
+                  <Text
+                    style={[
+                      styles.consolidadoValor,
+                      dados.resumoBancos.somaTotal < 0
+                        ? styles.neg
+                        : { color: "#0d6efd" },
+                    ]}
+                  >
+                    {brl(dados.resumoBancos.somaTotal)}
+                  </Text>
+                </View>
+
+                {dados.resumoBancos.contaPadrao ? (
+                  <View style={styles.bancoPadraoBox}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <Text style={styles.bold}>
+                        {dados.resumoBancos.contaPadrao.nome}
+                      </Text>
+                      <View style={styles.badgePadrao}>
+                        <Text style={styles.badgePadraoText}>Padrão</Text>
+                      </View>
+                    </View>
+                    <Text
+                      style={[
+                        styles.bold,
+                        dados.resumoBancos.contaPadrao.saldo_atual < 0
+                          ? styles.neg
+                          : dados.resumoBancos.contaPadrao.saldo_atual > 0
+                            ? styles.pos
+                            : styles.muted,
+                      ]}
+                    >
+                      {brl(dados.resumoBancos.contaPadrao.saldo_atual)}
+                    </Text>
+                  </View>
+                ) : null}
+
+                {dados.resumoBancos.contasSecundarias.length > 0 ? (
+                  <>
+                    <Text style={styles.bancosSubLabel}>
+                      Outros bancos (toque para extrato/lançar):
+                    </Text>
+                    <View style={{ gap: 6 }}>
+                      {dados.resumoBancos.contasSecundarias.map((bSec) => (
+                        <Pressable
+                          key={bSec.sync_uuid}
+                          style={styles.bancoSecBtn}
+                          onPress={() =>
+                            router.push({
+                              pathname: "/conta-extrato" as any,
+                              params: { conta_uuid: bSec.sync_uuid, comp },
+                            })
+                          }
+                        >
+                          <Text style={styles.bancoSecNome}>{bSec.nome}</Text>
+                          <Text
+                            style={[
+                              styles.bold,
+                              bSec.saldo_atual < 0
+                                ? styles.neg
+                                : bSec.saldo_atual > 0
+                                  ? styles.pos
+                                  : styles.muted,
+                            ]}
+                          >
+                            {brl(bSec.saldo_atual)}
+                          </Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                  </>
+                ) : (
+                  <Text style={styles.emptyText}>
+                    Nenhum banco secundário ativo.
+                  </Text>
+                )}
               </View>
             </View>
 
@@ -554,6 +754,94 @@ export default function TelaResumo() {
                 </Text>
               </View>
             </View>
+
+            {/* Transferências do Mês (exibido somente quando houver) */}
+            {transferencias.length > 0 ? (
+              <View style={[styles.card, { borderColor: "#9ec5fe" }]}>
+                <View
+                  style={[styles.cardHeader, { backgroundColor: "#cfe2ff" }]}
+                >
+                  <Text style={[styles.cardHeaderText, { color: "#052c65" }]}>
+                    ⇄ Transferências do Mês ({nomePadrao})
+                  </Text>
+                </View>
+                {transferencias.map((t) => {
+                  const ehEstorno = t.valor < 0;
+                  const jaEstornada =
+                    !ehEstorno &&
+                    !!t.transferencia_uuid &&
+                    transfEstornadas.has(t.transferencia_uuid);
+                  const valSigned = t.tipo === "RECEITA" ? t.valor : -t.valor;
+                  return (
+                    <View
+                      key={t.sync_uuid}
+                      style={[
+                        styles.rowItem,
+                        (ehEstorno || jaEstornada) && styles.rowEstorno,
+                      ]}
+                    >
+                      <View style={{ flex: 1, paddingRight: 8 }}>
+                        <Text
+                          style={[
+                            styles.itemDesc,
+                            (ehEstorno || jaEstornada) && styles.textoEstorno,
+                          ]}
+                        >
+                          {t.descricao}
+                          {jaEstornada ? " (Estornada)" : ""}
+                        </Text>
+                        {t.observacao ? (
+                          <Text style={styles.metaText}>
+                            Obs.: {t.observacao}
+                          </Text>
+                        ) : null}
+                        {t.data_vencimento ? (
+                          <Text style={styles.metaText}>
+                            Data: {formatarDataCurta(t.data_vencimento)}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <View style={styles.rowRight}>
+                        <Text
+                          style={[
+                            styles.itemValor,
+                            valSigned >= 0 ? styles.pos : styles.neg,
+                            (ehEstorno || jaEstornada) && styles.textoEstorno,
+                          ]}
+                        >
+                          {valSigned >= 0 ? "+" : "-"}
+                          {brl(Math.abs(valSigned))}
+                        </Text>
+                        {!fechado && !ehEstorno && !jaEstornada ? (
+                          <Pressable
+                            style={styles.btnEstorno}
+                            onPress={() => abrirModalEstorno(t)}
+                          >
+                            <Text style={styles.btnEstornoText}>
+                              ↩ Estornar
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    </View>
+                  );
+                })}
+                <View style={styles.subtotalRow}>
+                  <Text style={styles.bold}>Líquido Transferências</Text>
+                  <Text
+                    style={[
+                      styles.bold,
+                      dados.totais.transferencia_liquido >= 0
+                        ? styles.pos
+                        : styles.neg,
+                    ]}
+                  >
+                    {dados.totais.transferencia_liquido >= 0 ? "+" : "-"}
+                    {brl(Math.abs(dados.totais.transferencia_liquido))}
+                  </Text>
+                </View>
+              </View>
+            ) : null}
           </>
         ) : null}
       </ScrollView>
@@ -564,7 +852,7 @@ export default function TelaResumo() {
           <View style={styles.modalCard}>
             <ScrollView>
               <Text style={styles.modalTitle}>
-                Novo Lançamento ({tituloCompetencia(comp)})
+                Novo Lançamento ({nomePadrao} — {tituloCompetencia(comp)})
               </Text>
 
               <Text style={styles.label}>Tipo</Text>
@@ -734,6 +1022,110 @@ export default function TelaResumo() {
         </View>
       </Modal>
 
+      {/* Modal: Transferência entre Bancos */}
+      <Modal visible={modalTransf} transparent animationType="fade">
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <ScrollView>
+              <Text style={styles.modalTitle}>
+                ⇄ Transferência entre Bancos
+              </Text>
+
+              <Text style={styles.label}>Banco de Origem (Saída)</Text>
+              <View style={styles.chipRow}>
+                {(dados?.resumoBancos.todasContas ?? []).map((c) => (
+                  <Pressable
+                    key={`orig-${c.sync_uuid}`}
+                    style={[
+                      styles.chip,
+                      trOrigemUuid === c.sync_uuid && styles.chipAzulAtivo,
+                    ]}
+                    onPress={() => setTrOrigemUuid(c.sync_uuid)}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        trOrigemUuid === c.sync_uuid && styles.chipTextAtivo,
+                      ]}
+                    >
+                      {c.nome}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+
+              <Text style={styles.label}>Banco de Destino (Entrada)</Text>
+              <View style={styles.chipRow}>
+                {(dados?.resumoBancos.todasContas ?? []).map((c) => (
+                  <Pressable
+                    key={`dest-${c.sync_uuid}`}
+                    style={[
+                      styles.chip,
+                      trDestinoUuid === c.sync_uuid && styles.chipAtivo,
+                    ]}
+                    onPress={() => setTrDestinoUuid(c.sync_uuid)}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        trDestinoUuid === c.sync_uuid && styles.chipTextAtivo,
+                      ]}
+                    >
+                      {c.nome}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+
+              <Text style={styles.label}>Valor (R$)</Text>
+              <TextInput
+                style={styles.input}
+                value={trValorTxt}
+                onChangeText={setTrValorTxt}
+                keyboardType="decimal-pad"
+                placeholder="Ex: 200,00"
+              />
+
+              <Text style={styles.label}>Data (DD/MM/AAAA)</Text>
+              <TextInput
+                style={styles.input}
+                value={trDataTxt}
+                onChangeText={setTrDataTxt}
+                placeholder="Ex: 04/12/2026"
+              />
+
+              <Text style={styles.label}>Observação (opcional)</Text>
+              <TextInput
+                style={styles.input}
+                value={trObs}
+                onChangeText={setTrObs}
+                placeholder="Ex: PIX para reserva na XP"
+              />
+
+              <Text style={[styles.muted, { marginTop: 8, fontSize: 11 }]}>
+                Grava saída na origem e entrada no destino como PAGO. Não altera
+                Receitas nem Despesas do mês.
+              </Text>
+
+              <View style={styles.modalActions}>
+                <Pressable
+                  style={styles.btnSec}
+                  onPress={() => setModalTransf(false)}
+                >
+                  <Text style={styles.btnSecText}>Cancelar</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.btnPrim, { backgroundColor: "#0d6efd" }]}
+                  onPress={handleConfirmarTransferencia}
+                >
+                  <Text style={styles.btnPrimText}>Confirmar</Text>
+                </Pressable>
+              </View>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
       {/* Modal: Alterar Status / Datas */}
       <Modal visible={!!itemStatus} transparent animationType="fade">
         <View style={styles.modalOverlay}>
@@ -813,7 +1205,14 @@ export default function TelaResumo() {
               {itemEstorno ? brl(itemEstorno.valor) : ""}
             </Text>
 
-            {itemEstorno?.grupo_id ? (
+            {itemEstorno?.eh_transferencia === 1 ? (
+              <View style={styles.avisoTransfBox}>
+                <Text style={styles.avisoTransfText}>
+                  ⇄ Transferência entre bancos: a saída na origem e a entrada no
+                  destino serão estornadas automaticamente.
+                </Text>
+              </View>
+            ) : itemEstorno?.grupo_id ? (
               <View style={styles.chipRow}>
                 <Pressable
                   style={[
@@ -891,7 +1290,7 @@ const styles = StyleSheet.create({
   },
   navBtnText: { fontSize: 16, fontWeight: "700", color: "#374151" },
   navCenter: { alignItems: "center" },
-  navTitle: { fontSize: 16, fontWeight: "700", color: "#111827" },
+  navTitle: { fontSize: 15, fontWeight: "700", color: "#111827" },
   hojeLink: { fontSize: 12, color: "#0d6efd", marginTop: 2 },
   scrollContent: { padding: 12, paddingBottom: 28 },
   topActionRow: { marginBottom: 10 },
@@ -939,6 +1338,66 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderColor: "#e5e7eb",
   },
+  bancosHeader: {
+    backgroundColor: "#0d6efd",
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  btnTransferirHeader: {
+    backgroundColor: "#fff",
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 5,
+  },
+  btnTransferirHeaderText: {
+    color: "#0d6efd",
+    fontWeight: "700",
+    fontSize: 11,
+  },
+  consolidadoRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingBottom: 8,
+    marginBottom: 8,
+    borderBottomWidth: 1,
+    borderColor: "#e5e7eb",
+  },
+  mutedBold: { fontSize: 13, fontWeight: "700", color: "#4b5563" },
+  consolidadoValor: { fontSize: 18, fontWeight: "800" },
+  bancoPadraoBox: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    backgroundColor: "#f8f9fa",
+    borderWidth: 1,
+    borderColor: "#dee2e6",
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    marginBottom: 8,
+  },
+  badgePadrao: {
+    backgroundColor: "#cfe2ff",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 99,
+  },
+  badgePadraoText: { color: "#084298", fontSize: 10, fontWeight: "700" },
+  bancosSubLabel: { fontSize: 11, color: "#6b7280", marginBottom: 6 },
+  bancoSecBtn: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    borderWidth: 1,
+    borderColor: "#cbd5e1",
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    backgroundColor: "#fff",
+  },
+  bancoSecNome: { fontSize: 13, fontWeight: "600", color: "#111827" },
   cardHeaderText: { fontWeight: "700", fontSize: 13, color: "#1f2937" },
   cardHeaderWhite: { fontWeight: "700", fontSize: 13, color: "#fff" },
   cardBody: { padding: 12 },
@@ -1026,6 +1485,15 @@ const styles = StyleSheet.create({
   muted: { fontSize: 12, color: "#6b7280" },
   pos: { color: "#198754" },
   neg: { color: "#dc3545" },
+  avisoTransfBox: {
+    backgroundColor: "#cff4fc",
+    borderColor: "#9eeaf9",
+    borderWidth: 1,
+    borderRadius: 6,
+    padding: 8,
+    marginBottom: 8,
+  },
+  avisoTransfText: { fontSize: 12, color: "#055160" },
   modalOverlay: {
     flex: 1,
     backgroundColor: "rgba(0,0,0,0.45)",
@@ -1072,6 +1540,7 @@ const styles = StyleSheet.create({
     backgroundColor: "#f8fafc",
   },
   chipAtivo: { backgroundColor: "#198754", borderColor: "#198754" },
+  chipAzulAtivo: { backgroundColor: "#0d6efd", borderColor: "#0d6efd" },
   chipText: { fontSize: 12, color: "#374151", fontWeight: "600" },
   chipTextAtivo: { color: "#fff" },
   modalActions: {

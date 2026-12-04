@@ -1,6 +1,8 @@
-//    src/services/syncServices.ts
+// src/services/syncService.ts
 
 import { getConfig, lerBanco, salvarBanco, setConfig } from "../database/db";
+
+const SYNC_SCHEMA_VERSION = "2";
 
 export interface ResultadoVinculo {
   id: number;
@@ -32,12 +34,14 @@ function formatarDataHoraLocal(agora = new Date()): string {
 function mesclarPorUuid<T extends { sync_uuid: string; pendente_sync: number }>(
   atuais: T[],
   recebidos: any[],
+  normalizador?: (item: any) => any,
 ): number {
   if (!Array.isArray(recebidos) || recebidos.length === 0) return 0;
 
   let qtd = 0;
-  for (const item of recebidos) {
-    if (!item?.sync_uuid) continue;
+  for (const raw of recebidos) {
+    if (!raw?.sync_uuid) continue;
+    const item = normalizador ? normalizador(raw) : raw;
     const novo = { ...item, pendente_sync: 0 } as T;
     const idx = atuais.findIndex((x) => x.sync_uuid === item.sync_uuid);
     if (idx >= 0) {
@@ -49,6 +53,30 @@ function mesclarPorUuid<T extends { sync_uuid: string; pendente_sync: number }>(
   }
   return qtd;
 }
+
+const normConta = (c: any) => ({
+  ...c,
+  limite_cheque_especial: Number(c.limite_cheque_especial ?? 0),
+  saldo_inicial: Number(c.saldo_inicial ?? 0),
+  eh_padrao: Number(c.eh_padrao ?? 0),
+});
+
+const normLanc = (l: any) => ({
+  ...l,
+  valor: Number(l.valor ?? 0),
+  cartao_sync_uuid: l.cartao_sync_uuid ?? null,
+  conta_sync_uuid: l.conta_sync_uuid ?? null,
+  eh_transferencia: Number(l.eh_transferencia ?? 0),
+  transferencia_uuid: l.transferencia_uuid ?? null,
+  observacao: l.observacao ?? null,
+});
+
+const normDiaria = (d: any) => ({
+  ...d,
+  valor: Number(d.valor ?? 0),
+  conta_sync_uuid: d.conta_sync_uuid ?? null,
+  excluido_em: d.excluido_em ?? null,
+});
 
 export async function vincularDispositivo(params: {
   urlPc: string;
@@ -79,6 +107,7 @@ export async function vincularDispositivo(params: {
   await setConfig("sync_usuario_nome", data.usuario?.nome || "");
   await setConfig("sync_usuario_perfil", data.usuario?.perfil || "OPERADOR");
   await setConfig("ultimo_sync_utc", "");
+  await setConfig("sync_schema_version", SYNC_SCHEMA_VERSION);
   await setConfig("ultimo_sync", "Vinculado (aguardando 1º sync)");
 
   return data.usuario as ResultadoVinculo;
@@ -93,10 +122,11 @@ export async function desvincularDispositivo(): Promise<void> {
 }
 
 export async function sincronizarAgora(): Promise<ResultadoSync> {
-  const [urlRaw, token, ultimoSyncUtc] = await Promise.all([
+  const [urlRaw, token, ultimoSyncUtc, schemaSalvo] = await Promise.all([
     getConfig("pc_url", ""),
     getConfig("sync_token", ""),
     getConfig("ultimo_sync_utc", ""),
+    getConfig("sync_schema_version", ""),
   ]);
 
   const baseUrl = limparUrl(urlRaw);
@@ -106,6 +136,10 @@ export async function sincronizarAgora(): Promise<ResultadoSync> {
       "Aparelho ainda não vinculado. Faça o vínculo com seu usuário do PC.",
     );
   }
+
+  // Se o esquema local mudou (ex.: v1.2.0), força pull completo nesta rodada
+  const precisaFullPull = schemaSalvo !== SYNC_SCHEMA_VERSION;
+  const ultimoSyncEfetivo = precisaFullPull ? null : ultimoSyncUtc || null;
 
   const banco = await lerBanco();
 
@@ -130,7 +164,7 @@ export async function sincronizarAgora(): Promise<ResultadoSync> {
     },
     body: JSON.stringify({
       token,
-      ultimo_sync: ultimoSyncUtc || null,
+      ultimo_sync: ultimoSyncEfetivo,
       push,
     }),
   });
@@ -142,7 +176,6 @@ export async function sincronizarAgora(): Promise<ResultadoSync> {
     );
   }
 
-  // Se o push foi aceito, marca os registros enviados como sincronizados
   if (!data.push_bloqueado) {
     const marcarEnviados = (
       lista: { sync_uuid: string; pendente_sync: number }[],
@@ -164,13 +197,20 @@ export async function sincronizarAgora(): Promise<ResultadoSync> {
     marcarEnviados(banco.parcelas_cartao, push.parcelas_cartao);
   }
 
-  // Aplica o Pull (PC -> Celular)
   const pull = data.pull || {};
   let recebidos = 0;
-  recebidos += mesclarPorUuid(banco.contas_bancarias, pull.contas_bancarias);
+  recebidos += mesclarPorUuid(
+    banco.contas_bancarias,
+    pull.contas_bancarias,
+    normConta,
+  );
   recebidos += mesclarPorUuid(banco.cartoes_credito, pull.cartoes_credito);
-  recebidos += mesclarPorUuid(banco.lancamentos, pull.lancamentos);
-  recebidos += mesclarPorUuid(banco.despesas_diarias, pull.despesas_diarias);
+  recebidos += mesclarPorUuid(banco.lancamentos, pull.lancamentos, normLanc);
+  recebidos += mesclarPorUuid(
+    banco.despesas_diarias,
+    pull.despesas_diarias,
+    normDiaria,
+  );
   recebidos += mesclarPorUuid(banco.compras_cartao, pull.compras_cartao);
   recebidos += mesclarPorUuid(banco.parcelas_cartao, pull.parcelas_cartao);
 
@@ -179,6 +219,7 @@ export async function sincronizarAgora(): Promise<ResultadoSync> {
   if (data.servidor_agora) {
     await setConfig("ultimo_sync_utc", String(data.servidor_agora));
   }
+  await setConfig("sync_schema_version", SYNC_SCHEMA_VERSION);
   await setConfig("ultimo_sync", formatarDataHoraLocal());
   if (data.perfil) await setConfig("sync_usuario_perfil", String(data.perfil));
   if (data.usuario_nome) {
@@ -215,7 +256,6 @@ export async function restaurarDoPc(): Promise<ResultadoSync> {
     );
   }
 
-  // Envia push vazio e ultimo_sync = null para forçar carga completa do PC
   const resp = await fetch(`${baseUrl}/api/sync.php`, {
     method: "POST",
     headers: {
@@ -243,7 +283,6 @@ export async function restaurarDoPc(): Promise<ResultadoSync> {
     );
   }
 
-  // Só limpa os dados locais depois de receber a resposta válida do PC
   const bancoAtual = await lerBanco();
   const bancoLimpo: typeof bancoAtual = {
     ...bancoAtual,
@@ -260,12 +299,18 @@ export async function restaurarDoPc(): Promise<ResultadoSync> {
   recebidos += mesclarPorUuid(
     bancoLimpo.contas_bancarias,
     pull.contas_bancarias,
+    normConta,
   );
   recebidos += mesclarPorUuid(bancoLimpo.cartoes_credito, pull.cartoes_credito);
-  recebidos += mesclarPorUuid(bancoLimpo.lancamentos, pull.lancamentos);
+  recebidos += mesclarPorUuid(
+    bancoLimpo.lancamentos,
+    pull.lancamentos,
+    normLanc,
+  );
   recebidos += mesclarPorUuid(
     bancoLimpo.despesas_diarias,
     pull.despesas_diarias,
+    normDiaria,
   );
   recebidos += mesclarPorUuid(bancoLimpo.compras_cartao, pull.compras_cartao);
   recebidos += mesclarPorUuid(bancoLimpo.parcelas_cartao, pull.parcelas_cartao);
@@ -275,6 +320,7 @@ export async function restaurarDoPc(): Promise<ResultadoSync> {
   if (data.servidor_agora) {
     await setConfig("ultimo_sync_utc", String(data.servidor_agora));
   }
+  await setConfig("sync_schema_version", SYNC_SCHEMA_VERSION);
   await setConfig("ultimo_sync", formatarDataHoraLocal());
   if (data.perfil) await setConfig("sync_usuario_perfil", String(data.perfil));
   if (data.usuario_nome) {

@@ -1,4 +1,4 @@
-//   src/app(tabs)/_layout.tsx
+// src/app/(tabs)/_layout.tsx
 
 import { Ionicons } from "@expo/vector-icons";
 import Constants from "expo-constants";
@@ -10,6 +10,9 @@ import { estaDesbloqueado } from "../../services/authService";
 
 const VERSAO_APP =
   appConfig.expo.version ?? Constants.expoConfig?.version ?? "1.0.0";
+
+const corIcone = (color: unknown): string =>
+  typeof color === "string" ? color : "#6b7280";
 
 export default function TabsLayout() {
   const insets = useSafeAreaInsets();
@@ -76,7 +79,7 @@ export default function TabsLayout() {
         options={{
           title: "Resumo",
           tabBarIcon: ({ color }) => (
-            <Ionicons name="wallet-outline" size={22} color={color} />
+            <Ionicons name="wallet-outline" size={22} color={corIcone(color)} />
           ),
         }}
       />
@@ -85,7 +88,11 @@ export default function TabsLayout() {
         options={{
           title: "Diárias",
           tabBarIcon: ({ color }) => (
-            <Ionicons name="receipt-outline" size={22} color={color} />
+            <Ionicons
+              name="receipt-outline"
+              size={22}
+              color={corIcone(color)}
+            />
           ),
         }}
       />
@@ -94,7 +101,7 @@ export default function TabsLayout() {
         options={{
           title: "Cartões",
           tabBarIcon: ({ color }) => (
-            <Ionicons name="card-outline" size={22} color={color} />
+            <Ionicons name="card-outline" size={22} color={corIcone(color)} />
           ),
         }}
       />
@@ -104,7 +111,7 @@ export default function TabsLayout() {
           title: "Sync / Config",
           tabBarLabel: "Config",
           tabBarIcon: ({ color }) => (
-            <Ionicons name="sync-outline" size={22} color={color} />
+            <Ionicons name="sync-outline" size={22} color={corIcone(color)} />
           ),
         }}
       />
