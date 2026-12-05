@@ -22,6 +22,19 @@ function getContaPadraoUuid(banco: BancoLocal): string | null {
   return ativas.length > 0 ? ativas[0].sync_uuid : null;
 }
 
+function resolverContaCartaoUuid(
+  banco: BancoLocal,
+  cartao: CartaoCredito,
+): string | null {
+  if (cartao.conta_sync_uuid) {
+    const existeAtiva = banco.contas_bancarias.some(
+      (c) => c.sync_uuid === cartao.conta_sync_uuid && !c.excluido_em,
+    );
+    if (existeAtiva) return cartao.conta_sync_uuid;
+  }
+  return getContaPadraoUuid(banco);
+}
+
 export function calcularCompetenciaInicial(
   dataCompra: string,
   diaFechamento: number,
@@ -72,7 +85,7 @@ export function sincronizarFaturaNoBanco(
     return;
   }
 
-  const contaPadraoUuid = getContaPadraoUuid(banco);
+  const contaAlvoUuid = resolverContaCartaoUuid(banco, cartao);
   const [ano, mes] = competencia.split("-").map(Number);
   const ultimoDia = new Date(ano, mes, 0).getDate();
   const diaVenc = Math.min(cartao.dia_vencimento, ultimoDia);
@@ -88,8 +101,7 @@ export function sincronizarFaturaNoBanco(
       periodo,
       descricao,
       data_vencimento: dataVenc,
-      conta_sync_uuid:
-        banco.lancamentos[idxExistente].conta_sync_uuid ?? contaPadraoUuid,
+      conta_sync_uuid: contaAlvoUuid,
       atualizado_em: agora,
       pendente_sync: 1,
     };
@@ -108,7 +120,7 @@ export function sincronizarFaturaNoBanco(
       data_agendamento: null,
       data_vencimento: dataVenc,
       cartao_sync_uuid: cartaoSyncUuid,
-      conta_sync_uuid: contaPadraoUuid,
+      conta_sync_uuid: contaAlvoUuid,
       eh_transferencia: 0,
       transferencia_uuid: null,
       observacao: null,
@@ -133,6 +145,7 @@ export async function salvarCartao(dados: {
   dia_fechamento: number;
   dia_vencimento: number;
   ativo?: number;
+  conta_sync_uuid?: string | null;
 }): Promise<void> {
   const nome = dados.nome.trim();
   if (!nome) throw new Error("Informe o nome do cartão.");
@@ -147,16 +160,42 @@ export async function salvarCartao(dados: {
       (c) => c.sync_uuid === dados.sync_uuid,
     );
     if (idx >= 0) {
+      const anterior = banco.cartoes_credito[idx];
+      const novaContaUuid =
+        dados.conta_sync_uuid !== undefined
+          ? dados.conta_sync_uuid || null
+          : (anterior.conta_sync_uuid ?? null);
+
       banco.cartoes_credito[idx] = {
-        ...banco.cartoes_credito[idx],
+        ...anterior,
         nome,
         limite: Math.max(0, dados.limite),
         dia_fechamento: diaFech,
         dia_vencimento: diaVenc,
         ativo: dados.ativo ?? 1,
+        conta_sync_uuid: novaContaUuid,
         atualizado_em: agora,
         pendente_sync: 1,
       };
+
+      // Se mudou o banco do cartão, migra faturas ainda não pagas para o novo banco
+      if ((anterior.conta_sync_uuid ?? null) !== novaContaUuid) {
+        const contaAlvo = resolverContaCartaoUuid(
+          banco,
+          banco.cartoes_credito[idx],
+        );
+        for (const l of banco.lancamentos) {
+          if (
+            l.cartao_sync_uuid === dados.sync_uuid &&
+            l.tipo === "DESPESA" &&
+            l.status !== "PAGO"
+          ) {
+            l.conta_sync_uuid = contaAlvo;
+            l.atualizado_em = agora;
+            l.pendente_sync = 1;
+          }
+        }
+      }
     }
   } else {
     banco.cartoes_credito.push({
@@ -166,6 +205,7 @@ export async function salvarCartao(dados: {
       dia_fechamento: diaFech,
       dia_vencimento: diaVenc,
       ativo: 1,
+      conta_sync_uuid: dados.conta_sync_uuid || null,
       atualizado_em: agora,
       pendente_sync: 1,
     });

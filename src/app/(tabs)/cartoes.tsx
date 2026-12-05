@@ -1,4 +1,4 @@
-//   src/app(tabs)/cartoes.tsx
+// src/app/(tabs)/cartoes.tsx
 
 import { useFocusEffect } from "expo-router";
 import { useCallback, useState } from "react";
@@ -11,7 +11,7 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { CartaoCredito } from "../../database/db";
+import { CartaoCredito, ContaBancaria } from "../../database/db";
 import {
   competenciaHoje,
   deslocarCompetencia,
@@ -28,6 +28,7 @@ import {
 } from "../../services/cartaoService";
 import {
   getDadosMes,
+  listarContasBancarias,
   ParcelaDetalhada,
 } from "../../services/financeiroService";
 import { avisar, brl, confirmar, parseValorBR } from "../../utils/ui";
@@ -49,6 +50,7 @@ export default function TelaCartoes() {
   const [comp, setComp] = useState(competenciaHoje());
   const [cartoesAtivos, setCartoesAtivos] = useState<CartaoCredito[]>([]);
   const [todosCartoes, setTodosCartoes] = useState<CartaoCredito[]>([]);
+  const [contas, setContas] = useState<ContaBancaria[]>([]);
   const [parcelas, setParcelas] = useState<ParcelaDetalhada[]>([]);
 
   // Modal Nova Compra
@@ -69,17 +71,20 @@ export default function TelaCartoes() {
   const [cardFech, setCardFech] = useState("10");
   const [cardVenc, setCardVenc] = useState("20");
   const [cardAtivo, setCardAtivo] = useState(1);
+  const [cardContaUuid, setCardContaUuid] = useState("");
 
   const fechado = mesEstaFechado(comp);
 
   const carregar = useCallback(async () => {
-    const [dadosMes, listaCompleta] = await Promise.all([
+    const [dadosMes, listaCompleta, listaContas] = await Promise.all([
       getDadosMes(comp),
       listarCartoes(),
+      listarContasBancarias(),
     ]);
     setCartoesAtivos(dadosMes.cartoesAtivos);
     setParcelas(dadosMes.parcelasCartao);
     setTodosCartoes(listaCompleta);
+    setContas(listaContas);
   }, [comp]);
 
   useFocusEffect(
@@ -87,6 +92,11 @@ export default function TelaCartoes() {
       carregar();
     }, [carregar]),
   );
+
+  const nomeBancoPorUuid = (uuid: string | null | undefined): string => {
+    if (!uuid) return "Padrão";
+    return contas.find((c) => c.sync_uuid === uuid)?.nome ?? "Padrão";
+  };
 
   function abrirNovaCompra() {
     if (cartoesAtivos.length === 0) {
@@ -133,6 +143,7 @@ export default function TelaCartoes() {
     setCardFech("10");
     setCardVenc("20");
     setCardAtivo(1);
+    setCardContaUuid("");
   }
 
   function editarCartaoExistente(c: CartaoCredito) {
@@ -142,6 +153,7 @@ export default function TelaCartoes() {
     setCardFech(String(c.dia_fechamento));
     setCardVenc(String(c.dia_vencimento));
     setCardAtivo(c.ativo);
+    setCardContaUuid(c.conta_sync_uuid ?? "");
   }
 
   async function handleSalvarCartao() {
@@ -153,6 +165,7 @@ export default function TelaCartoes() {
         dia_fechamento: Number(cardFech) || 10,
         dia_vencimento: Number(cardVenc) || 20,
         ativo: cardAtivo,
+        conta_sync_uuid: cardContaUuid || null,
       });
       limparFormCartao();
       await carregar();
@@ -235,11 +248,12 @@ export default function TelaCartoes() {
             return (
               <View key={card.sync_uuid} style={styles.card}>
                 <View style={styles.cardHeaderDark}>
-                  <View>
+                  <View style={{ flex: 1, paddingRight: 8 }}>
                     <Text style={styles.cardTitleWhite}>{card.nome}</Text>
                     <Text style={styles.cardSubWhite}>
                       Fech. dia {card.dia_fechamento} • Venc. dia{" "}
-                      {card.dia_vencimento}
+                      {card.dia_vencimento} • Banco:{" "}
+                      {nomeBancoPorUuid(card.conta_sync_uuid)}
                     </Text>
                   </View>
                   <View style={styles.totalBadge}>
@@ -369,7 +383,7 @@ export default function TelaCartoes() {
                           styles.chipTextAtivo,
                       ]}
                     >
-                      {c.nome}
+                      {c.nome} ({nomeBancoPorUuid(c.conta_sync_uuid)})
                     </Text>
                   </Pressable>
                 ))}
@@ -415,7 +429,7 @@ export default function TelaCartoes() {
 
               <Text style={styles.hint}>
                 O mês da 1.ª fatura é calculado pelo dia de fechamento e o total
-                é atualizado automaticamente no Contas a Pagar.
+                é lançado automaticamente no banco vinculado ao cartão.
               </Text>
 
               <View style={styles.modalActions}>
@@ -450,6 +464,45 @@ export default function TelaCartoes() {
                 onChangeText={setCardNome}
                 placeholder="Ex: Banco do Brasil, XP..."
               />
+
+              <Text style={styles.label}>Banco da Fatura</Text>
+              <View style={styles.chipRow}>
+                <Pressable
+                  style={[
+                    styles.chip,
+                    cardContaUuid === "" && styles.chipAtivo,
+                  ]}
+                  onPress={() => setCardContaUuid("")}
+                >
+                  <Text
+                    style={[
+                      styles.chipText,
+                      cardContaUuid === "" && styles.chipTextAtivo,
+                    ]}
+                  >
+                    Padrão
+                  </Text>
+                </Pressable>
+                {contas.map((ct) => (
+                  <Pressable
+                    key={ct.sync_uuid}
+                    style={[
+                      styles.chip,
+                      cardContaUuid === ct.sync_uuid && styles.chipAtivo,
+                    ]}
+                    onPress={() => setCardContaUuid(ct.sync_uuid)}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        cardContaUuid === ct.sync_uuid && styles.chipTextAtivo,
+                      ]}
+                    >
+                      {ct.nome}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
 
               <View style={styles.row3}>
                 <View style={{ flex: 1.4 }}>
@@ -535,7 +588,8 @@ export default function TelaCartoes() {
                       {c.nome} {!c.ativo ? "(Inativo)" : ""}
                     </Text>
                     <Text style={styles.itemMeta}>
-                      Limite {brl(c.limite)} • Fech. {c.dia_fechamento} • Venc.{" "}
+                      Banco: {nomeBancoPorUuid(c.conta_sync_uuid)} • Limite{" "}
+                      {brl(c.limite)} • Fech. {c.dia_fechamento} • Venc.{" "}
                       {c.dia_vencimento}
                     </Text>
                   </View>

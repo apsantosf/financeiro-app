@@ -27,8 +27,10 @@ import {
 } from "../../services/authService";
 import {
   excluirContaBancaria,
+  getContaPrincipalLocalUuid,
   listarContasBancarias,
   salvarContaBancaria,
+  setContaPrincipalLocalUuid,
 } from "../../services/financeiroService";
 import {
   desvincularDispositivo,
@@ -69,6 +71,7 @@ export default function TelaConfig() {
 
   // Bancos e Cheque Especial
   const [contas, setContas] = useState<ContaBancaria[]>([]);
+  const [contaLocalUuid, setContaLocalUuid] = useState("");
   const [editContaUuid, setEditContaUuid] = useState<string | undefined>(
     undefined,
   );
@@ -90,7 +93,7 @@ export default function TelaConfig() {
         ? "http://localhost:8000"
         : "http://192.168.0.72:8000";
 
-    const [u, t, uNome, uPerf, ult, listaContas, banco, tMin] =
+    const [u, t, uNome, uPerf, ult, listaContas, banco, tMin, localUuid] =
       await Promise.all([
         getConfig("pc_url", defaultUrl),
         getConfig("sync_token", ""),
@@ -100,6 +103,7 @@ export default function TelaConfig() {
         listarContasBancarias(),
         lerBanco(),
         getTimeoutBloqueioMin(),
+        getContaPrincipalLocalUuid(),
       ]);
 
     setUrlPc(u);
@@ -109,6 +113,7 @@ export default function TelaConfig() {
     setUltimoSync(ult);
     setContas(listaContas);
     setTimeoutMin(tMin);
+    setContaLocalUuid(localUuid);
 
     const qtdPend =
       banco.contas_bancarias.filter((x) => x.pendente_sync === 1).length +
@@ -219,6 +224,11 @@ export default function TelaConfig() {
     );
   }
 
+  async function handleSelecionarContaLocal(uuid: string) {
+    await setContaPrincipalLocalUuid(uuid);
+    setContaLocalUuid(uuid);
+  }
+
   function limparFormBanco() {
     setEditContaUuid(undefined);
     setBancoNome("");
@@ -277,6 +287,9 @@ export default function TelaConfig() {
         try {
           await excluirContaBancaria(c.sync_uuid);
           if (editContaUuid === c.sync_uuid) limparFormBanco();
+          if (contaLocalUuid === c.sync_uuid) {
+            await setContaPrincipalLocalUuid("");
+          }
           await carregar();
         } catch (e: any) {
           avisar("Atenção", e?.message || "Não foi possível remover a conta.");
@@ -430,6 +443,59 @@ export default function TelaConfig() {
           <Text style={styles.totalBadge}>{brl(totalCheque)}</Text>
         </View>
         <View style={styles.cardBody}>
+          {contas.length > 0 ? (
+            <>
+              <Text style={[styles.label, { marginTop: 0 }]}>
+                Banco Principal neste Aparelho
+              </Text>
+              <Text style={styles.helperText}>
+                Salvo apenas neste celular (não altera outros aparelhos). Em
+                "Automático", segue o banco do usuário no PC ou o padrão global.
+              </Text>
+              <View style={styles.timeoutGrid}>
+                <Pressable
+                  style={[
+                    styles.timeoutChip,
+                    contaLocalUuid === "" && styles.timeoutChipAtivo,
+                  ]}
+                  onPress={() => handleSelecionarContaLocal("")}
+                >
+                  <Text
+                    style={[
+                      styles.timeoutChipText,
+                      contaLocalUuid === "" && styles.timeoutChipTextAtivo,
+                    ]}
+                  >
+                    Automático
+                  </Text>
+                </Pressable>
+                {contas.map((c) => {
+                  const sel = contaLocalUuid === c.sync_uuid;
+                  return (
+                    <Pressable
+                      key={`loc-${c.sync_uuid}`}
+                      style={[
+                        styles.timeoutChip,
+                        sel && styles.timeoutChipAtivo,
+                      ]}
+                      onPress={() => handleSelecionarContaLocal(c.sync_uuid)}
+                    >
+                      <Text
+                        style={[
+                          styles.timeoutChipText,
+                          sel && styles.timeoutChipTextAtivo,
+                        ]}
+                      >
+                        {c.nome}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <View style={styles.divider} />
+            </>
+          ) : null}
+
           <Text style={styles.label}>Nome do Banco</Text>
           <TextInput
             style={styles.input}
@@ -495,8 +561,7 @@ export default function TelaConfig() {
                 bancoPadrao && styles.padraoToggleTextAtivo,
               ]}
             >
-              {bancoPadrao ? "☑" : "☐"} Conta padrão da tela inicial (Contas a
-              Pagar/Receber)
+              {bancoPadrao ? "☑" : "☐"} Conta padrão global do sistema
             </Text>
           </Pressable>
 

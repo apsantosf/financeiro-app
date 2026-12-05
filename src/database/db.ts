@@ -23,6 +23,7 @@ export interface CartaoCredito {
   dia_fechamento: number;
   dia_vencimento: number;
   ativo: number; // 1 ou 0
+  conta_sync_uuid: string | null;
   atualizado_em: string;
   pendente_sync: number;
 }
@@ -139,6 +140,18 @@ export async function lerBanco(): Promise<BancoLocal> {
       pendente_sync: Number(c.pendente_sync ?? 0),
     }));
 
+    const cartoes_credito: CartaoCredito[] = (parsed.cartoes_credito ?? []).map(
+      (ct: any) => ({
+        ...ct,
+        limite: Number(ct.limite ?? 0),
+        dia_fechamento: Number(ct.dia_fechamento ?? 10),
+        dia_vencimento: Number(ct.dia_vencimento ?? 20),
+        ativo: Number(ct.ativo ?? 1),
+        conta_sync_uuid: ct.conta_sync_uuid ?? null,
+        pendente_sync: Number(ct.pendente_sync ?? 0),
+      }),
+    );
+
     const lancamentos: Lancamento[] = (parsed.lancamentos ?? []).map(
       (l: any) => ({
         ...l,
@@ -164,7 +177,7 @@ export async function lerBanco(): Promise<BancoLocal> {
 
     return {
       contas_bancarias,
-      cartoes_credito: parsed.cartoes_credito ?? [],
+      cartoes_credito,
       lancamentos,
       despesas_diarias,
       compras_cartao: parsed.compras_cartao ?? [],

@@ -7,10 +7,12 @@ import {
   ContaBancaria,
   DespesaDiaria,
   gerarUuid,
+  getConfig,
   Lancamento,
   lerBanco,
   ParcelaCartao,
   salvarBanco,
+  setConfig,
 } from "../database/db";
 import {
   AvisoDataNaoUtil,
@@ -56,6 +58,7 @@ export interface ExtratoConta {
 
 export interface DadosMes {
   contaPadrao: ContaBancaria | null;
+  ehPadraoGlobal: boolean;
   lancamentos: Lancamento[];
   transferencias: Lancamento[];
   diarias: DespesaDiaria[];
@@ -114,9 +117,56 @@ function ordenarContasAtivas(contas: ContaBancaria[]): ContaBancaria[] {
     });
 }
 
-function encontrarContaPadrao(banco: BancoLocal): ContaBancaria | null {
+function encontrarContaPadraoGlobal(banco: BancoLocal): ContaBancaria | null {
   const ativas = ordenarContasAtivas(banco.contas_bancarias);
   return ativas.length > 0 ? ativas[0] : null;
+}
+
+export async function getContaPrincipalLocalUuid(): Promise<string> {
+  return getConfig("conta_principal_local_uuid", "");
+}
+
+export async function setContaPrincipalLocalUuid(
+  contaUuid: string,
+): Promise<void> {
+  await setConfig("conta_principal_local_uuid", contaUuid.trim());
+}
+
+/**
+ * Resolve o banco efetivo neste aparelho (fora do sync, sem conflito entre celulares):
+ * 1) Escolha local explícita no aparelho (Config)
+ * 2) Banco padrão do usuário definido no PC (recebido no sync)
+ * 3) Banco padrão global do sistema (eh_padrao = 1)
+ */
+async function resolverContaEfetiva(banco: BancoLocal): Promise<{
+  conta: ContaBancaria | null;
+  padraoGlobal: ContaBancaria | null;
+  ehPadraoGlobal: boolean;
+}> {
+  const ativas = ordenarContasAtivas(banco.contas_bancarias);
+  const padraoGlobal = ativas.length > 0 ? ativas[0] : null;
+
+  const [localUuid, usuarioPcUuid] = await Promise.all([
+    getConfig("conta_principal_local_uuid", ""),
+    getConfig("sync_usuario_conta_padrao_uuid", ""),
+  ]);
+
+  let escolhida: ContaBancaria | null = null;
+  if (localUuid) {
+    escolhida = ativas.find((c) => c.sync_uuid === localUuid) ?? null;
+  }
+  if (!escolhida && usuarioPcUuid) {
+    escolhida = ativas.find((c) => c.sync_uuid === usuarioPcUuid) ?? null;
+  }
+  if (!escolhida) {
+    escolhida = padraoGlobal;
+  }
+
+  const ehPadraoGlobal = Boolean(
+    escolhida && padraoGlobal && escolhida.sync_uuid === padraoGlobal.sync_uuid,
+  );
+
+  return { conta: escolhida, padraoGlobal, ehPadraoGlobal };
 }
 
 function pertenceAConta(
@@ -186,36 +236,49 @@ function calcularSaldoAcumuladoConta(
 function montarResumoBancos(
   banco: BancoLocal,
   competencia: string,
+  contaDestaqueUuid?: string | null,
 ): ResumoBancos {
   const ativas = ordenarContasAtivas(banco.contas_bancarias);
-  let contaPadrao: ContaComSaldo | null = null;
+  const padraoGlobalUuid = ativas.length > 0 ? ativas[0].sync_uuid : null;
+
+  const destaqueUuid =
+    contaDestaqueUuid && ativas.some((c) => c.sync_uuid === contaDestaqueUuid)
+      ? contaDestaqueUuid
+      : padraoGlobalUuid;
+
+  let contaDestaque: ContaComSaldo | null = null;
   const contasSecundarias: ContaComSaldo[] = [];
   let somaTotal = 0;
 
-  ativas.forEach((c, idx) => {
-    const ehPadrao = c.eh_padrao === 1 || (contaPadrao === null && idx === 0);
+  for (const c of ativas) {
+    const ehPadraoGlobal =
+      padraoGlobalUuid !== null && c.sync_uuid === padraoGlobalUuid;
     const saldoAtual = calcularSaldoAcumuladoConta(
       banco,
       c,
       competencia,
-      ehPadrao,
+      ehPadraoGlobal,
     );
     const comSaldo: ContaComSaldo = { ...c, saldo_atual: saldoAtual };
     somaTotal += saldoAtual;
 
-    if (ehPadrao && contaPadrao === null) {
-      contaPadrao = comSaldo;
+    if (
+      destaqueUuid !== null &&
+      c.sync_uuid === destaqueUuid &&
+      contaDestaque === null
+    ) {
+      contaDestaque = comSaldo;
     } else {
       contasSecundarias.push(comSaldo);
     }
-  });
+  }
 
-  const todasContas = contaPadrao
-    ? [contaPadrao, ...contasSecundarias]
+  const todasContas = contaDestaque
+    ? [contaDestaque, ...contasSecundarias]
     : contasSecundarias;
 
   return {
-    contaPadrao,
+    contaPadrao: contaDestaque,
     contasSecundarias,
     todasContas,
     somaTotal: round2(somaTotal),
@@ -226,19 +289,30 @@ export async function getResumoBancos(
   competencia: string,
 ): Promise<ResumoBancos> {
   const banco = await lerBanco();
-  return montarResumoBancos(banco, competencia);
+  const { conta } = await resolverContaEfetiva(banco);
+  return montarResumoBancos(banco, competencia, conta?.sync_uuid ?? null);
 }
 
 export async function getDadosMes(competencia: string): Promise<DadosMes> {
   const banco = await lerBanco();
-  const resumoBancos = montarResumoBancos(banco, competencia);
+  const { conta: contaFoco, ehPadraoGlobal } =
+    await resolverContaEfetiva(banco);
+  const resumoBancos = montarResumoBancos(
+    banco,
+    competencia,
+    contaFoco?.sync_uuid ?? null,
+  );
   const contaPadrao = resumoBancos.contaPadrao;
 
   const todosLancMes = banco.lancamentos
     .filter((l) => {
       if (l.competencia !== competencia) return false;
       if (!contaPadrao) return true;
-      return pertenceAConta(l.conta_sync_uuid, contaPadrao.sync_uuid, true);
+      return pertenceAConta(
+        l.conta_sync_uuid,
+        contaPadrao.sync_uuid,
+        ehPadraoGlobal,
+      );
     })
     .sort((a, b) => {
       if (a.eh_transferencia !== b.eh_transferencia) {
@@ -260,20 +334,24 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
     .filter((d) => {
       if (d.competencia !== competencia || d.excluido_em) return false;
       if (!contaPadrao) return true;
-      return pertenceAConta(d.conta_sync_uuid, contaPadrao.sync_uuid, true);
+      return pertenceAConta(
+        d.conta_sync_uuid,
+        contaPadrao.sync_uuid,
+        ehPadraoGlobal,
+      );
     })
     .sort((a, b) => b.data_gasto.localeCompare(a.data_gasto));
 
   const totalDiarias = round2(diarias.reduce((acc, d) => acc + d.valor, 0));
 
-  // Saldo acumulado (PAGO) de meses anteriores + saldo_inicial do banco padrão
+  // Saldo acumulado (PAGO) de meses anteriores + saldo_inicial da conta em foco
   let saldoMesAnterior = 0;
   if (contaPadrao) {
     saldoMesAnterior = calcularSaldoAnteriorConta(
       banco,
       contaPadrao,
       competencia,
-      true,
+      ehPadraoGlobal,
     );
   } else {
     const saldoAntLanc = banco.lancamentos
@@ -382,7 +460,7 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
   const total_geral_projetado = round2(saldoMesAnterior + total_geral);
   const saldo_real_acumulado = round2(saldoMesAnterior + saldo_real);
 
-  // Cheque especial (conta padrão; fallback para soma dos bancos ativos)
+  // Cheque especial (conta em foco; fallback para soma dos bancos ativos)
   const limiteCheque = contaPadrao
     ? Number(contaPadrao.limite_cheque_especial ?? 0)
     : banco.contas_bancarias
@@ -394,10 +472,21 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
   const disponivel = Math.max(0, round2(limiteCheque - valorUsado));
   const excedido = Math.max(0, round2(valorUsado - limiteCheque));
 
-  // Cartões ativos + parcelas do mês
+  // Cartões ativos (priorizando os vinculados à conta em foco) + parcelas do mês
+  const cartaoEhFoco = (ct: CartaoCredito): boolean => {
+    if (!contaPadrao) return false;
+    if (ct.conta_sync_uuid === contaPadrao.sync_uuid) return true;
+    return ehPadraoGlobal && !ct.conta_sync_uuid;
+  };
+
   const cartoesAtivos = banco.cartoes_credito
     .filter((c) => c.ativo === 1)
-    .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
+    .sort((a, b) => {
+      const fA = cartaoEhFoco(a) ? 0 : 1;
+      const fB = cartaoEhFoco(b) ? 0 : 1;
+      if (fA !== fB) return fA - fB;
+      return a.nome.localeCompare(b.nome, "pt-BR");
+    });
 
   const mapaCartoes = new Map(
     banco.cartoes_credito.map((c) => [c.sync_uuid, c]),
@@ -429,6 +518,7 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
 
   return {
     contaPadrao,
+    ehPadraoGlobal,
     lancamentos,
     transferencias,
     diarias,
@@ -483,21 +573,21 @@ export async function getExtratoConta(
   );
   if (!conta) return null;
 
-  const contaPadrao = encontrarContaPadrao(banco);
-  const ehPadrao = contaPadrao?.sync_uuid === conta.sync_uuid;
+  const contaPadraoGlobal = encontrarContaPadraoGlobal(banco);
+  const ehPadraoGlobal = contaPadraoGlobal?.sync_uuid === conta.sync_uuid;
 
   const saldoAnterior = calcularSaldoAnteriorConta(
     banco,
     conta,
     competencia,
-    ehPadrao,
+    ehPadraoGlobal,
   );
 
   const movimentos = banco.lancamentos
     .filter(
       (l) =>
         l.competencia === competencia &&
-        pertenceAConta(l.conta_sync_uuid, conta.sync_uuid, ehPadrao),
+        pertenceAConta(l.conta_sync_uuid, conta.sync_uuid, ehPadraoGlobal),
     )
     .sort((a, b) => {
       const da = a.data_vencimento ?? (a.data_lancamento ?? "").slice(0, 10);
@@ -511,7 +601,7 @@ export async function getExtratoConta(
         (d) =>
           d.competencia === competencia &&
           !d.excluido_em &&
-          pertenceAConta(d.conta_sync_uuid, conta.sync_uuid, ehPadrao),
+          pertenceAConta(d.conta_sync_uuid, conta.sync_uuid, ehPadraoGlobal),
       )
       .reduce((acc, d) => acc + d.valor, 0),
   );
@@ -587,7 +677,9 @@ export async function salvarLancamento(params: {
   const banco = await lerBanco();
 
   const contaAlvoUuid =
-    params.conta_sync_uuid ?? encontrarContaPadrao(banco)?.sync_uuid ?? null;
+    params.conta_sync_uuid ??
+    (await resolverContaEfetiva(banco)).conta?.sync_uuid ??
+    null;
   const obsLimpa = (params.observacao ?? "").trim() || null;
 
   for (let i = 0; i < totalRepeticoes; i++) {
@@ -864,7 +956,9 @@ export async function salvarDiaria(params: {
 
   const banco = await lerBanco();
   const contaUuid =
-    params.conta_sync_uuid ?? encontrarContaPadrao(banco)?.sync_uuid ?? null;
+    params.conta_sync_uuid ??
+    (await resolverContaEfetiva(banco)).conta?.sync_uuid ??
+    null;
 
   banco.despesas_diarias.push({
     sync_uuid: gerarUuid(),

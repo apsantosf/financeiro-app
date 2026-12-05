@@ -109,7 +109,8 @@ export async function vincularDispositivo(params: {
   await setConfig("ultimo_sync_utc", "");
   await setConfig("sync_schema_version", SYNC_SCHEMA_VERSION);
   await setConfig("ultimo_sync", "Vinculado (aguardando 1º sync)");
-
+  await setConfig("sync_usuario_conta_padrao_uuid", "");
+  await setConfig("conta_principal_local_uuid", "");
   return data.usuario as ResultadoVinculo;
 }
 
@@ -117,6 +118,8 @@ export async function desvincularDispositivo(): Promise<void> {
   await setConfig("sync_token", "");
   await setConfig("sync_usuario_nome", "");
   await setConfig("sync_usuario_perfil", "");
+  await setConfig("sync_usuario_conta_padrao_uuid", "");
+  await setConfig("conta_principal_local_uuid", "");
   await setConfig("ultimo_sync_utc", "");
   await setConfig("ultimo_sync", "Nunca sincronizado");
 }
