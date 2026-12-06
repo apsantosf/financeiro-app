@@ -1,5 +1,6 @@
 // src/app/(tabs)/config.tsx
 
+import { Ionicons } from "@expo/vector-icons";
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useState } from "react";
 import {
@@ -8,6 +9,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -21,10 +23,15 @@ import {
 } from "../../database/db";
 import {
   alterarSenha,
+  autenticarComBiometria,
   getTimeoutBloqueioMin,
   marcarDesbloqueado,
+  obterStatusBiometria,
   OPCOES_TIMEOUT_MIN,
+  setBiometriaAtiva,
   setTimeoutBloqueioMin,
+  sinalizarBloqueioManual,
+  StatusBiometria,
 } from "../../services/authService";
 import {
   excluirContaBancaria,
@@ -45,6 +52,14 @@ import {
   parseMoedaInput,
 } from "../../utils/mascaras";
 import { avisar, brl, confirmar } from "../../utils/ui";
+
+const STATUS_BIO_INICIAL: StatusBiometria = {
+  suportada: false,
+  cadastrada: false,
+  disponivel: false,
+  ativa: false,
+  rotulo: "Biometria",
+};
 
 export default function TelaConfig() {
   const router = useRouter();
@@ -78,10 +93,13 @@ export default function TelaConfig() {
   const [bancoSaldoInicial, setBancoSaldoInicial] = useState("");
   const [bancoPadrao, setBancoPadrao] = useState(false);
 
-  // Segurança (Senha única + tempo de bloqueio)
+  // Segurança (Senha única + tempo de bloqueio + biometria)
   const [senhaAtual, setSenhaAtual] = useState("");
   const [novaSenha, setNovaSenha] = useState("");
   const [timeoutMin, setTimeoutMin] = useState<number>(15);
+  const [statusBio, setStatusBio] =
+    useState<StatusBiometria>(STATUS_BIO_INICIAL);
+  const [ocupadoBio, setOcupadoBio] = useState(false);
 
   const carregar = useCallback(async () => {
     const defaultUrl =
@@ -89,18 +107,29 @@ export default function TelaConfig() {
         ? "http://localhost:8000"
         : "http://192.168.0.72:8000";
 
-    const [u, t, uNome, uPerf, ult, listaContas, banco, tMin, localUuid] =
-      await Promise.all([
-        getConfig("pc_url", defaultUrl),
-        getConfig("sync_token", ""),
-        getConfig("sync_usuario_nome", ""),
-        getConfig("sync_usuario_perfil", ""),
-        getConfig("ultimo_sync", "Nunca sincronizado"),
-        listarContasBancarias(),
-        lerBanco(),
-        getTimeoutBloqueioMin(),
-        getContaPrincipalLocalUuid(),
-      ]);
+    const [
+      u,
+      t,
+      uNome,
+      uPerf,
+      ult,
+      listaContas,
+      banco,
+      tMin,
+      localUuid,
+      bioStatus,
+    ] = await Promise.all([
+      getConfig("pc_url", defaultUrl),
+      getConfig("sync_token", ""),
+      getConfig("sync_usuario_nome", ""),
+      getConfig("sync_usuario_perfil", ""),
+      getConfig("ultimo_sync", "Nunca sincronizado"),
+      listarContasBancarias(),
+      lerBanco(),
+      getTimeoutBloqueioMin(),
+      getContaPrincipalLocalUuid(),
+      obterStatusBiometria(),
+    ]);
 
     setUrlPc(u);
     setTokenSync(t === "fin_sync_2026" ? "" : t);
@@ -110,6 +139,7 @@ export default function TelaConfig() {
     setContas(listaContas);
     setTimeoutMin(tMin);
     setContaLocalUuid(localUuid);
+    setStatusBio(bioStatus);
 
     const qtdPend =
       banco.contas_bancarias.filter((x) => x.pendente_sync === 1).length +
@@ -306,6 +336,35 @@ export default function TelaConfig() {
   async function handleAlterarTimeout(min: number) {
     await setTimeoutBloqueioMin(min);
     setTimeoutMin(min);
+  }
+
+  async function handleToggleBiometria(novoValor: boolean) {
+    if (!statusBio.disponivel || ocupadoBio) return;
+
+    if (!novoValor) {
+      await setBiometriaAtiva(false);
+      setStatusBio((prev) => ({ ...prev, ativa: false }));
+      return;
+    }
+
+    setOcupadoBio(true);
+    try {
+      const res = await autenticarComBiometria(
+        `Confirmar ${statusBio.rotulo.toLowerCase()} para ativar o desbloqueio`,
+      );
+      if (res.sucesso) {
+        await setBiometriaAtiva(true);
+        setStatusBio((prev) => ({ ...prev, ativa: true }));
+        avisar(
+          "Biometria ativada",
+          `Você poderá entrar usando ${statusBio.rotulo.toLowerCase()} ou a senha única.`,
+        );
+      } else if (!res.cancelado && res.erro) {
+        avisar("Biometria não ativada", res.erro);
+      }
+    } finally {
+      setOcupadoBio(false);
+    }
   }
 
   const totalCheque = contas.reduce(
@@ -648,10 +707,12 @@ export default function TelaConfig() {
         </View>
       </View>
 
-      {/* Segurança (Bloqueio Automático + Senha Única) */}
+      {/* Segurança (Bloqueio Automático + Biometria + Senha Única) */}
       <View style={styles.card}>
         <View style={styles.cardHeader}>
-          <Text style={styles.cardHeaderText}>Segurança (Senha Única)</Text>
+          <Text style={styles.cardHeaderText}>
+            Segurança (Senha Única e Biometria)
+          </Text>
         </View>
         <View style={styles.cardBody}>
           <Text style={[styles.label, { marginTop: 0 }]}>
@@ -689,6 +750,39 @@ export default function TelaConfig() {
 
           <View style={styles.divider} />
 
+          <View style={styles.bioRow}>
+            <View style={{ flex: 1, paddingRight: 10 }}>
+              <View style={styles.bioTitleRow}>
+                <Ionicons
+                  name="finger-print"
+                  size={16}
+                  color={statusBio.disponivel ? "#198754" : "#9ca3af"}
+                />
+                <Text style={[styles.label, { marginTop: 0, marginBottom: 0 }]}>
+                  Desbloquear com {statusBio.rotulo}
+                </Text>
+              </View>
+              <Text
+                style={[styles.helperText, { marginTop: 4, marginBottom: 0 }]}
+              >
+                {statusBio.disponivel
+                  ? "Permite entrar com a biometria do aparelho mantendo a senha única como alternativa."
+                  : statusBio.motivoIndisponivel}
+              </Text>
+            </View>
+            <Switch
+              value={statusBio.disponivel && statusBio.ativa}
+              onValueChange={handleToggleBiometria}
+              disabled={!statusBio.disponivel || ocupadoBio}
+              trackColor={{ false: "#cbd5e1", true: "#86efac" }}
+              thumbColor={
+                statusBio.disponivel && statusBio.ativa ? "#198754" : "#f8fafc"
+              }
+            />
+          </View>
+
+          <View style={styles.divider} />
+
           <Text style={styles.label}>Senha Atual</Text>
           <CampoSenha
             value={senhaAtual}
@@ -715,6 +809,7 @@ export default function TelaConfig() {
       <Pressable
         style={styles.btnBloquear}
         onPress={() => {
+          sinalizarBloqueioManual();
           marcarDesbloqueado(false);
           router.replace("/login");
         }}
@@ -789,6 +884,16 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: "#6b7280",
     marginBottom: 8,
+  },
+  bioRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  bioTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
   padraoToggle: {
     marginTop: 10,

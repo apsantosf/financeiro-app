@@ -1,7 +1,8 @@
 // src/app/login.tsx
 
+import { Ionicons } from "@expo/vector-icons";
 import { useRouter } from "expo-router";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -13,8 +14,11 @@ import {
 } from "react-native";
 import { CampoSenha } from "../components/CampoSenha";
 import {
+  autenticarComBiometria,
+  consumirBloqueioManual,
   definirSenha,
   marcarDesbloqueado,
+  obterStatusBiometria,
   senhaJaConfigurada,
   validarSenha,
 } from "../services/authService";
@@ -23,16 +27,65 @@ export default function TelaSenhaUnica() {
   const router = useRouter();
   const [carregando, setCarregando] = useState(true);
   const [jaTemSenha, setJaTemSenha] = useState(false);
+  const [biometriaHabilitada, setBiometriaHabilitada] = useState(false);
+  const [rotuloBiometria, setRotuloBiometria] = useState("Digital");
+  const [autenticandoBio, setAutenticandoBio] = useState(false);
   const [senha, setSenha] = useState("");
   const [confirmacao, setConfirmacao] = useState("");
   const [erro, setErro] = useState("");
 
+  const autoDisparadoRef = useRef(false);
+
+  const handleBiometria = useCallback(async () => {
+    setErro("");
+    setAutenticandoBio(true);
+    try {
+      const res = await autenticarComBiometria(
+        "Desbloquear Controle Financeiro",
+      );
+      if (res.sucesso) {
+        marcarDesbloqueado(true);
+        router.replace("/(tabs)");
+        return;
+      }
+      if (!res.cancelado && res.erro) {
+        setErro(res.erro);
+      }
+    } finally {
+      setAutenticandoBio(false);
+    }
+  }, [router]);
+
   useEffect(() => {
-    senhaJaConfigurada().then((ok) => {
-      setJaTemSenha(ok);
+    let ativo = true;
+
+    async function inicializar() {
+      const [temSenha, statusBio] = await Promise.all([
+        senhaJaConfigurada(),
+        obterStatusBiometria(),
+      ]);
+
+      if (!ativo) return;
+
+      const podeUsarBio = temSenha && statusBio.disponivel && statusBio.ativa;
+      setJaTemSenha(temSenha);
+      setBiometriaHabilitada(podeUsarBio);
+      setRotuloBiometria(statusBio.rotulo);
       setCarregando(false);
-    });
-  }, []);
+
+      const foiBloqueioManual = consumirBloqueioManual();
+      if (podeUsarBio && !foiBloqueioManual && !autoDisparadoRef.current) {
+        autoDisparadoRef.current = true;
+        handleBiometria();
+      }
+    }
+
+    inicializar();
+
+    return () => {
+      ativo = false;
+    };
+  }, [handleBiometria]);
 
   async function handleSubmit() {
     setErro("");
@@ -80,7 +133,9 @@ export default function TelaSenhaUnica() {
         <Text style={styles.titulo}>Controle Financeiro</Text>
         <Text style={styles.subtitulo}>
           {jaTemSenha
-            ? "Informe sua senha única para entrar"
+            ? biometriaHabilitada
+              ? `Use sua ${rotuloBiometria.toLowerCase()} ou informe a senha única`
+              : "Informe sua senha única para entrar"
             : "Primeiro acesso: crie sua senha única"}
         </Text>
 
@@ -114,11 +169,37 @@ export default function TelaSenhaUnica() {
           </>
         )}
 
-        <Pressable style={styles.botao} onPress={handleSubmit}>
+        <Pressable
+          style={styles.botao}
+          onPress={handleSubmit}
+          disabled={autenticandoBio}
+        >
           <Text style={styles.botaoTexto}>
             {jaTemSenha ? "Desbloquear" : "Salvar Senha e Entrar"}
           </Text>
         </Pressable>
+
+        {jaTemSenha && biometriaHabilitada && (
+          <Pressable
+            style={[
+              styles.botaoBiometria,
+              autenticandoBio && styles.botaoDesabilitado,
+            ]}
+            onPress={handleBiometria}
+            disabled={autenticandoBio}
+          >
+            {autenticandoBio ? (
+              <ActivityIndicator size="small" color="#198754" />
+            ) : (
+              <Ionicons name="finger-print" size={20} color="#198754" />
+            )}
+            <Text style={styles.botaoBiometriaTexto}>
+              {autenticandoBio
+                ? "Aguardando biometria..."
+                : `Entrar com ${rotuloBiometria}`}
+            </Text>
+          </Pressable>
+        )}
       </View>
     </KeyboardAvoidingView>
   );
@@ -167,6 +248,26 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   botaoTexto: { color: "#fff", fontWeight: "700", fontSize: 15 },
+  botaoBiometria: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    borderWidth: 1,
+    borderColor: "#198754",
+    backgroundColor: "#f0fdf4",
+    paddingVertical: 11,
+    borderRadius: 8,
+    marginTop: 10,
+  },
+  botaoBiometriaTexto: {
+    color: "#15803d",
+    fontWeight: "700",
+    fontSize: 14,
+  },
+  botaoDesabilitado: {
+    opacity: 0.65,
+  },
   erroBox: {
     backgroundColor: "#fee2e2",
     borderRadius: 8,

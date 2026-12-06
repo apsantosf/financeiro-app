@@ -5,6 +5,7 @@ import { useEffect, useRef } from "react";
 import { AppState, Platform, StyleSheet, View } from "react-native";
 import {
   estaDesbloqueado,
+  estaEmAutenticacaoBiometrica,
   getTimeoutBloqueioMin,
   getUltimaAtividade,
   inscreverTimeoutBloqueio,
@@ -40,6 +41,7 @@ export default function RootLayout() {
       const limiteMin = timeoutMinRef.current;
       if (limiteMin <= 0) return;
       if (!estaDesbloqueado()) return;
+      if (estaEmAutenticacaoBiometrica()) return;
       if (pathnameRef.current === "/login" || pathnameRef.current === "/") {
         return;
       }
