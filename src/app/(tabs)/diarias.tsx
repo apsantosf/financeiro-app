@@ -1,4 +1,4 @@
-//   src/app(tabs)/diarias.tsx
+// src/app/(tabs)/diarias.tsx
 
 import { useFocusEffect } from "expo-router";
 import { useCallback, useState } from "react";
@@ -10,6 +10,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { CampoDataBr } from "../../components/CampoDataBr";
 import { DespesaDiaria } from "../../database/db";
 import {
   competenciaHoje,
@@ -24,23 +25,18 @@ import {
   getDadosMes,
   salvarDiaria,
 } from "../../services/financeiroService";
-import { avisar, brl, confirmar, parseValorBR } from "../../utils/ui";
-
-function normalizarDataIso(texto: string): string | null {
-  const limpo = texto.trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(limpo)) return limpo;
-  const m = limpo.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-  if (m) return `${m[3]}-${m[2]}-${m[1]}`;
-  return null;
-}
-
-function isoParaBr(iso: string): string {
-  const [y, m, d] = iso.slice(0, 10).split("-");
-  return `${d}/${m}/${y}`;
-}
+import {
+  brParaIso,
+  formatarMoedaEntrada,
+  isoParaBr,
+  numeroParaMoedaInput,
+  parseMoedaInput,
+} from "../../utils/mascaras";
+import { avisar, brl, confirmar } from "../../utils/ui";
 
 export default function TelaDiarias() {
   const [comp, setComp] = useState(competenciaHoje());
+  const [contaNome, setContaNome] = useState("Principal");
   const [lista, setLista] = useState<DespesaDiaria[]>([]);
   const [total, setTotal] = useState(0);
 
@@ -53,6 +49,7 @@ export default function TelaDiarias() {
 
   const carregar = useCallback(async () => {
     const res = await getDadosMes(comp);
+    setContaNome(res.contaPadrao?.nome ?? "Principal");
     setLista(res.diarias);
     setTotal(res.totais.gastos_diversos);
   }, [comp]);
@@ -71,12 +68,12 @@ export default function TelaDiarias() {
   }
 
   async function handleSalvar() {
-    const dataIso = normalizarDataIso(dataTxt);
+    const dataIso = brParaIso(dataTxt);
     if (!dataIso) {
-      avisar("Data inválida", "Informe a data no formato DD/MM/AAAA.");
+      avisar("Data inválida", "Informe uma data válida no formato dd/mm/aaaa.");
       return;
     }
-    const valor = parseValorBR(valorTxt);
+    const valor = parseMoedaInput(valorTxt, true);
     if (!descricao.trim() || valor === 0) {
       avisar(
         "Campos obrigatórios",
@@ -113,7 +110,7 @@ export default function TelaDiarias() {
     setEditUuid(item.sync_uuid);
     setDataTxt(isoParaBr(item.data_gasto));
     setDescricao(item.descricao);
-    setValorTxt(item.valor.toFixed(2).replace(".", ","));
+    setValorTxt(numeroParaMoedaInput(item.valor, true));
   }
 
   function handleExcluir(item: DespesaDiaria) {
@@ -137,7 +134,9 @@ export default function TelaDiarias() {
         >
           <Text style={styles.navBtnText}>«</Text>
         </Pressable>
-        <Text style={styles.navTitle}>{tituloCompetencia(comp)}</Text>
+        <Text style={styles.navTitle}>
+          {tituloCompetencia(comp)} ({contaNome})
+        </Text>
         <Pressable
           style={styles.navBtn}
           onPress={() => setComp(deslocarCompetencia(comp, 1))}
@@ -146,7 +145,10 @@ export default function TelaDiarias() {
         </Pressable>
       </View>
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
+      <ScrollView
+        contentContainerStyle={styles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+      >
         {/* Formulário de lançamento rápido */}
         {!fechado ? (
           <View style={styles.card}>
@@ -157,31 +159,26 @@ export default function TelaDiarias() {
               ]}
             >
               <Text style={styles.cardHeaderWhite}>
-                {editUuid ? "Editar Gasto Diário" : "Novo Gasto Diário"}
+                {editUuid
+                  ? `Editar Gasto Diário (${contaNome})`
+                  : `Novo Gasto Diário (${contaNome})`}
               </Text>
             </View>
             <View style={styles.cardBody}>
-              <View style={styles.row2}>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.label}>Data</Text>
-                  <TextInput
-                    style={styles.input}
-                    value={dataTxt}
-                    onChangeText={setDataTxt}
-                    placeholder="DD/MM/AAAA"
-                  />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.label}>Valor (R$)</Text>
-                  <TextInput
-                    style={styles.input}
-                    value={valorTxt}
-                    onChangeText={setValorTxt}
-                    keyboardType="decimal-pad"
-                    placeholder="Ex: 45,50"
-                  />
-                </View>
-              </View>
+              <Text style={styles.label}>Data</Text>
+              <CampoDataBr value={dataTxt} onChangeText={setDataTxt} />
+
+              <Text style={styles.label}>Valor (aceita "-" para estorno)</Text>
+              <TextInput
+                style={styles.input}
+                value={valorTxt}
+                onChangeText={(txt) =>
+                  setValorTxt(formatarMoedaEntrada(txt, true))
+                }
+                keyboardType="numbers-and-punctuation"
+                placeholder="R$ 0,00"
+                placeholderTextColor="#9ca3af"
+              />
 
               <Text style={styles.label}>Descrição</Text>
               <TextInput
@@ -189,6 +186,7 @@ export default function TelaDiarias() {
                 value={descricao}
                 onChangeText={setDescricao}
                 placeholder="Ex: Padaria, Mercado, Combustível..."
+                placeholderTextColor="#9ca3af"
               />
 
               <View style={styles.btnRow}>
@@ -226,7 +224,13 @@ export default function TelaDiarias() {
             <Text style={styles.emptyText}>Nenhum gasto diário neste mês.</Text>
           ) : (
             lista.map((item) => (
-              <View key={item.sync_uuid} style={styles.itemRow}>
+              <View
+                key={item.sync_uuid}
+                style={[
+                  styles.itemRow,
+                  item.valor < 0 && styles.itemRowEstorno,
+                ]}
+              >
                 <View style={{ flex: 1, paddingRight: 8 }}>
                   <Text style={styles.itemDesc}>{item.descricao}</Text>
                   <Text style={styles.itemMeta}>
@@ -234,7 +238,14 @@ export default function TelaDiarias() {
                   </Text>
                 </View>
                 <View style={{ alignItems: "flex-end" }}>
-                  <Text style={styles.itemValor}>{brl(item.valor)}</Text>
+                  <Text
+                    style={[
+                      styles.itemValor,
+                      item.valor < 0 && styles.itemValorPos,
+                    ]}
+                  >
+                    {brl(item.valor)}
+                  </Text>
                   {!fechado ? (
                     <View style={styles.itemActions}>
                       <Pressable onPress={() => iniciarEdicao(item)}>
@@ -274,7 +285,7 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   navBtnText: { fontSize: 16, fontWeight: "700", color: "#374151" },
-  navTitle: { fontSize: 16, fontWeight: "700", color: "#111827" },
+  navTitle: { fontSize: 15, fontWeight: "700", color: "#111827" },
   scrollContent: { padding: 12, paddingBottom: 28 },
   card: {
     backgroundColor: "#fff",
@@ -294,21 +305,22 @@ const styles = StyleSheet.create({
   cardHeaderText: { fontWeight: "700", fontSize: 13, color: "#1f2937" },
   cardHeaderWhite: { fontWeight: "700", fontSize: 13, color: "#fff" },
   cardBody: { padding: 12 },
-  row2: { flexDirection: "row", gap: 8 },
   label: {
     fontSize: 12,
     fontWeight: "600",
     color: "#374151",
-    marginTop: 6,
+    marginTop: 8,
     marginBottom: 4,
   },
   input: {
     borderWidth: 1,
     borderColor: "#cbd5e1",
-    borderRadius: 6,
+    borderRadius: 8,
     paddingHorizontal: 10,
     paddingVertical: 8,
     fontSize: 14,
+    color: "#111827",
+    backgroundColor: "#fff",
   },
   btnRow: {
     flexDirection: "row",
@@ -351,10 +363,15 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
     borderBottomWidth: 1,
     borderColor: "#f3f4f6",
+    backgroundColor: "#fff",
+  },
+  itemRowEstorno: {
+    backgroundColor: "#eefaf1",
   },
   itemDesc: { fontSize: 13, fontWeight: "600", color: "#111827" },
   itemMeta: { fontSize: 11, color: "#6b7280", marginTop: 2 },
   itemValor: { fontSize: 13, fontWeight: "700", color: "#dc3545" },
+  itemValorPos: { color: "#198754" },
   itemActions: { flexDirection: "row", gap: 12, marginTop: 4 },
   linkEdit: { fontSize: 12, color: "#0d6efd", fontWeight: "600" },
   linkDel: { fontSize: 12, color: "#dc3545", fontWeight: "600" },

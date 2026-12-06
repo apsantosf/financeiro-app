@@ -10,6 +10,15 @@ import {
 } from "../database/db";
 import { deslocarCompetencia } from "./calendarioHelper";
 
+export type TipoValorParcelado = "VALOR_TOTAL" | "VALOR_PARCELA";
+
+export interface UsoLimiteCartao {
+  limite: number;
+  usado: number;
+  disponivel: number;
+  percentual: number;
+}
+
 function getContaPadraoUuid(banco: BancoLocal): string | null {
   const ativas = banco.contas_bancarias
     .filter((c) => !c.excluido_em)
@@ -42,6 +51,54 @@ export function calcularCompetenciaInicial(
   const [y, m, d] = dataCompra.split("-").map(Number);
   const baseComp = `${y}-${String(m).padStart(2, "0")}`;
   return d >= diaFechamento ? deslocarCompetencia(baseComp, 1) : baseComp;
+}
+
+export function calcularUsoLimiteCartoesNoBanco(
+  banco: BancoLocal,
+  competenciaBase: string,
+): Record<string, UsoLimiteCartao> {
+  const faturasPagas = new Set<string>();
+  for (const l of banco.lancamentos) {
+    if (
+      l.cartao_sync_uuid &&
+      l.competencia >= competenciaBase &&
+      l.tipo === "DESPESA" &&
+      l.valor > 0 &&
+      l.status === "PAGO"
+    ) {
+      faturasPagas.add(`${l.cartao_sync_uuid}|${l.competencia}`);
+    }
+  }
+
+  const somaPorCartao: Record<string, number> = {};
+  for (const p of banco.parcelas_cartao) {
+    if (p.competencia < competenciaBase) continue;
+    if (faturasPagas.has(`${p.cartao_sync_uuid}|${p.competencia}`)) continue;
+    somaPorCartao[p.cartao_sync_uuid] =
+      Math.round(
+        ((somaPorCartao[p.cartao_sync_uuid] ?? 0) + p.valor_parcela) * 100,
+      ) / 100;
+  }
+
+  const resultado: Record<string, UsoLimiteCartao> = {};
+  for (const c of banco.cartoes_credito) {
+    const limite = Math.max(0, Number(c.limite || 0));
+    const usado = Math.max(0, somaPorCartao[c.sync_uuid] ?? 0);
+    const disponivel = Math.max(0, Math.round((limite - usado) * 100) / 100);
+    const percentual =
+      limite > 0 ? Math.round((usado / limite) * 1000) / 10 : 0;
+
+    resultado[c.sync_uuid] = { limite, usado, disponivel, percentual };
+  }
+
+  return resultado;
+}
+
+export async function obterUsoLimiteCartoes(
+  competenciaBase: string,
+): Promise<Record<string, UsoLimiteCartao>> {
+  const banco = await lerBanco();
+  return calcularUsoLimiteCartoesNoBanco(banco, competenciaBase);
 }
 
 export function sincronizarFaturaNoBanco(
@@ -220,6 +277,7 @@ export async function registrarCompraCartao(params: {
   descricao: string;
   valor_total: number;
   total_parcelas: number;
+  tipo_valor?: TipoValorParcelado;
 }): Promise<string> {
   const descricao = params.descricao.trim();
   if (!descricao) throw new Error("Informe a descrição da compra.");
@@ -235,6 +293,26 @@ export async function registrarCompraCartao(params: {
     1,
     Math.min(48, Math.round(params.total_parcelas)),
   );
+  const tipoValor: TipoValorParcelado =
+    params.tipo_valor === "VALOR_PARCELA" ? "VALOR_PARCELA" : "VALOR_TOTAL";
+
+  const valorInformado = Math.round(params.valor_total * 100) / 100;
+  let valorBase: number;
+  let valorUltima: number;
+  let valorTotalCompra: number;
+
+  if (totalParcelas > 1 && tipoValor === "VALOR_PARCELA") {
+    valorBase = valorInformado;
+    valorUltima = valorInformado;
+    valorTotalCompra = Math.round(valorInformado * totalParcelas * 100) / 100;
+  } else {
+    valorTotalCompra = valorInformado;
+    valorBase =
+      Math.floor((valorTotalCompra * 100) / totalParcelas + 1e-9) / 100;
+    const somaBase = Math.round(valorBase * (totalParcelas - 1) * 100) / 100;
+    valorUltima = Math.round((valorTotalCompra - somaBase) * 100) / 100;
+  }
+
   const compInicial = calcularCompetenciaInicial(
     params.data_compra,
     cartao.dia_fechamento,
@@ -247,16 +325,11 @@ export async function registrarCompraCartao(params: {
     cartao_sync_uuid: cartao.sync_uuid,
     data_compra: params.data_compra,
     descricao,
-    valor_total: Math.round(params.valor_total * 100) / 100,
+    valor_total: valorTotalCompra,
     total_parcelas: totalParcelas,
     atualizado_em: agora,
     pendente_sync: 1,
   });
-
-  const valorBase =
-    Math.floor((params.valor_total / totalParcelas) * 100) / 100;
-  const somaBase = Math.round(valorBase * (totalParcelas - 1) * 100) / 100;
-  const valorUltima = Math.round((params.valor_total - somaBase) * 100) / 100;
 
   const compsAfetadas: string[] = [];
   for (let i = 1; i <= totalParcelas; i++) {

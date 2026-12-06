@@ -12,6 +12,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { CampoSenha } from "../../components/CampoSenha";
 import {
   ContaBancaria,
   getConfig,
@@ -38,17 +39,12 @@ import {
   sincronizarAgora,
   vincularDispositivo,
 } from "../../services/syncService";
-import { avisar, brl, confirmar, parseValorBR } from "../../utils/ui";
-
-function parseSaldoBR(valor: string): number {
-  const limpo = valor.trim().replace(/R\$/gi, "").replace(/\s+/g, "");
-  if (!limpo) return 0;
-  const norm = limpo.includes(",")
-    ? limpo.replace(/\./g, "").replace(",", ".")
-    : limpo;
-  const num = Number(norm);
-  return Number.isFinite(num) ? Math.round(num * 100) / 100 : 0;
-}
+import {
+  formatarMoedaEntrada,
+  numeroParaMoedaInput,
+  parseMoedaInput,
+} from "../../utils/mascaras";
+import { avisar, brl, confirmar } from "../../utils/ui";
 
 export default function TelaConfig() {
   const router = useRouter();
@@ -244,11 +240,9 @@ export default function TelaConfig() {
     setBancoNome(c.nome);
     setBancoAgencia(c.agencia ?? "");
     setBancoConta(c.conta_corrente ?? "");
-    setBancoLimite(c.limite_cheque_especial.toFixed(2).replace(".", ","));
+    setBancoLimite(numeroParaMoedaInput(c.limite_cheque_especial, false));
     setBancoSaldoInicial(
-      Number(c.saldo_inicial ?? 0)
-        .toFixed(2)
-        .replace(".", ","),
+      numeroParaMoedaInput(Number(c.saldo_inicial ?? 0), true),
     );
     setBancoPadrao(c.eh_padrao === 1);
   }
@@ -260,8 +254,8 @@ export default function TelaConfig() {
         nome: bancoNome,
         agencia: bancoAgencia,
         conta_corrente: bancoConta,
-        limite_cheque_especial: parseValorBR(bancoLimite),
-        saldo_inicial: parseSaldoBR(bancoSaldoInicial),
+        limite_cheque_especial: parseMoedaInput(bancoLimite, false),
+        saldo_inicial: parseMoedaInput(bancoSaldoInicial, true),
         eh_padrao: bancoPadrao ? 1 : 0,
       });
       limparFormBanco();
@@ -320,7 +314,11 @@ export default function TelaConfig() {
   );
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+    <ScrollView
+      style={styles.screen}
+      contentContainerStyle={styles.content}
+      keyboardShouldPersistTaps="handled"
+    >
       {/* Sincronização PC <-> Android */}
       <View style={styles.card}>
         <View style={[styles.cardHeaderRow, { backgroundColor: "#1f2937" }]}>
@@ -340,6 +338,7 @@ export default function TelaConfig() {
             onChangeText={setUrlPc}
             autoCapitalize="none"
             placeholder="http://192.168.0.72:8000"
+            placeholderTextColor="#9ca3af"
           />
 
           {!estaVinculado ? (
@@ -351,14 +350,13 @@ export default function TelaConfig() {
                 onChangeText={setLoginPc}
                 autoCapitalize="none"
                 placeholder="Usuário de login do sistema financeiro"
+                placeholderTextColor="#9ca3af"
               />
 
               <Text style={styles.label}>Senha do Sistema</Text>
-              <TextInput
-                style={styles.input}
+              <CampoSenha
                 value={senhaPc}
                 onChangeText={setSenhaPc}
-                secureTextEntry
                 placeholder="Senha de login do sistema financeiro"
               />
 
@@ -368,6 +366,7 @@ export default function TelaConfig() {
                 value={nomeDispositivo}
                 onChangeText={setNomeDispositivo}
                 placeholder="Ex: Celular Antonio"
+                placeholderTextColor="#9ca3af"
               />
 
               <Pressable
@@ -502,6 +501,7 @@ export default function TelaConfig() {
             value={bancoNome}
             onChangeText={setBancoNome}
             placeholder="Ex: Banco do Brasil, Itaú..."
+            placeholderTextColor="#9ca3af"
           />
 
           <View style={styles.row2}>
@@ -512,6 +512,7 @@ export default function TelaConfig() {
                 value={bancoAgencia}
                 onChangeText={setBancoAgencia}
                 placeholder="Ex: 1234-5"
+                placeholderTextColor="#9ca3af"
               />
             </View>
             <View style={{ flex: 1.3 }}>
@@ -521,29 +522,36 @@ export default function TelaConfig() {
                 value={bancoConta}
                 onChangeText={setBancoConta}
                 placeholder="Ex: 56789-0"
+                placeholderTextColor="#9ca3af"
               />
             </View>
           </View>
 
           <View style={styles.row2}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.label}>Limite Cheque (R$)</Text>
+              <Text style={styles.label}>Limite Cheque</Text>
               <TextInput
                 style={styles.input}
                 value={bancoLimite}
-                onChangeText={setBancoLimite}
-                keyboardType="decimal-pad"
-                placeholder="0,00"
+                onChangeText={(txt) =>
+                  setBancoLimite(formatarMoedaEntrada(txt, false))
+                }
+                keyboardType="number-pad"
+                placeholder="R$ 0,00"
+                placeholderTextColor="#9ca3af"
               />
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={styles.label}>Saldo Inicial (R$)</Text>
+              <Text style={styles.label}>Saldo Inicial (aceita "-")</Text>
               <TextInput
                 style={styles.input}
                 value={bancoSaldoInicial}
-                onChangeText={setBancoSaldoInicial}
+                onChangeText={(txt) =>
+                  setBancoSaldoInicial(formatarMoedaEntrada(txt, true))
+                }
                 keyboardType="numbers-and-punctuation"
-                placeholder="0,00"
+                placeholder="R$ 0,00"
+                placeholderTextColor="#9ca3af"
               />
             </View>
           </View>
@@ -589,9 +597,16 @@ export default function TelaConfig() {
                 ]
                   .filter(Boolean)
                   .join(" • ");
+                const ehPadraoRow = c.eh_padrao === 1;
 
                 return (
-                  <View key={c.sync_uuid} style={styles.bancoRow}>
+                  <View
+                    key={c.sync_uuid}
+                    style={[
+                      styles.bancoRow,
+                      ehPadraoRow && styles.bancoRowPadrao,
+                    ]}
+                  >
                     <View style={{ flex: 1, paddingRight: 8 }}>
                       <View
                         style={{
@@ -601,7 +616,7 @@ export default function TelaConfig() {
                         }}
                       >
                         <Text style={styles.bold}>{c.nome}</Text>
-                        {c.eh_padrao === 1 ? (
+                        {ehPadraoRow ? (
                           <View style={styles.badgePadrao}>
                             <Text style={styles.badgePadraoText}>Padrão</Text>
                           </View>
@@ -619,7 +634,7 @@ export default function TelaConfig() {
                       <Pressable onPress={() => iniciarEdicaoBanco(c)}>
                         <Text style={styles.linkEdit}>Editar</Text>
                       </Pressable>
-                      {c.eh_padrao !== 1 ? (
+                      {!ehPadraoRow ? (
                         <Pressable onPress={() => handleExcluirBanco(c)}>
                           <Text style={styles.linkDel}>Excluir</Text>
                         </Pressable>
@@ -675,19 +690,19 @@ export default function TelaConfig() {
           <View style={styles.divider} />
 
           <Text style={styles.label}>Senha Atual</Text>
-          <TextInput
-            style={styles.input}
-            secureTextEntry
+          <CampoSenha
             value={senhaAtual}
             onChangeText={setSenhaAtual}
+            placeholder="Digite a senha atual"
           />
+
           <Text style={styles.label}>Nova Senha (mín. 4 caracteres)</Text>
-          <TextInput
-            style={styles.input}
-            secureTextEntry
+          <CampoSenha
             value={novaSenha}
             onChangeText={setNovaSenha}
+            placeholder="Digite a nova senha"
           />
+
           <Pressable
             style={[styles.btnPrim, { marginTop: 10 }]}
             onPress={handleAlterarSenha}
@@ -785,18 +800,18 @@ const styles = StyleSheet.create({
     backgroundColor: "#f8f9fa",
   },
   padraoToggleAtivo: {
-    borderColor: "#0d6efd",
-    backgroundColor: "#e7f1ff",
+    borderColor: "#f0d57a",
+    backgroundColor: "#fff8db",
   },
   padraoToggleText: { fontSize: 12, color: "#374151", fontWeight: "600" },
-  padraoToggleTextAtivo: { color: "#084298" },
+  padraoToggleTextAtivo: { color: "#664d03" },
   badgePadrao: {
-    backgroundColor: "#0d6efd",
+    backgroundColor: "#ffc107",
     paddingHorizontal: 6,
     paddingVertical: 1,
     borderRadius: 99,
   },
-  badgePadraoText: { color: "#fff", fontSize: 10, fontWeight: "700" },
+  badgePadraoText: { color: "#111827", fontSize: 10, fontWeight: "700" },
   timeoutGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -830,10 +845,12 @@ const styles = StyleSheet.create({
   input: {
     borderWidth: 1,
     borderColor: "#cbd5e1",
-    borderRadius: 6,
+    borderRadius: 8,
     paddingHorizontal: 10,
     paddingVertical: 8,
     fontSize: 14,
+    color: "#111827",
+    backgroundColor: "#fff",
   },
   btnRow: { flexDirection: "row", gap: 8, marginTop: 12 },
   btnPrim: {
@@ -871,8 +888,16 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     alignItems: "center",
     paddingVertical: 8,
+    paddingHorizontal: 8,
     borderTopWidth: 1,
     borderColor: "#f3f4f6",
+    borderRadius: 6,
+  },
+  bancoRowPadrao: {
+    backgroundColor: "#fff8db",
+    borderColor: "#f0d57a",
+    borderWidth: 1,
+    marginBottom: 4,
   },
   bancoActions: { flexDirection: "row", gap: 12 },
   linkEdit: { fontSize: 12, color: "#0d6efd", fontWeight: "600" },

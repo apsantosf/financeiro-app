@@ -1,49 +1,49 @@
 // src/app/(tabs)/index.tsx
 
 import { useFocusEffect, useRouter } from "expo-router";
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   Modal,
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
 } from "react-native";
+import { CampoDataBr } from "../../components/CampoDataBr";
 import { Lancamento } from "../../database/db";
 import {
   competenciaHoje,
   dataLimiteFechamentoBr,
   deslocarCompetencia,
+  hojeIso,
   mesEstaFechado,
   tituloCompetencia,
   verificarDataNaoUtil,
 } from "../../services/calendarioHelper";
+import { TipoValorParcelado } from "../../services/cartaoService";
 import {
   alterarStatusLancamento,
   DadosMes,
   estornarLancamento,
   getDadosMes,
+  getOcultarEstornados,
+  identificarLancamentosEstornados,
   salvarLancamento,
+  setOcultarEstornados,
   transferirEntreBancos,
 } from "../../services/financeiroService";
-import { avisar, brl, parseValorBR } from "../../utils/ui";
-
-function normalizarDataIso(texto: string): string | null {
-  const limpo = texto.trim();
-  if (!limpo) return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(limpo)) return limpo;
-  const m = limpo.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-  if (m) return `${m[3]}-${m[2]}-${m[1]}`;
-  return null;
-}
-
-function hojeBr(): string {
-  const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
-}
+import {
+  brParaIso,
+  formatarMoedaEntrada,
+  gerarPreviaParcelas,
+  isoParaBr,
+  parseMoedaInput,
+} from "../../utils/mascaras";
+import { webTooltip } from "../../utils/tooltip";
+import { avisar, brl } from "../../utils/ui";
 
 function formatarDataCurta(iso: string | null): string {
   if (!iso || iso.length < 10) return "";
@@ -61,6 +61,7 @@ export default function TelaResumo() {
   const router = useRouter();
   const [comp, setComp] = useState(competenciaHoje());
   const [dados, setDados] = useState<DadosMes | null>(null);
+  const [ocultarEstornados, setOcultarEstornadosState] = useState(false);
 
   // Modal Novo Lançamento
   const [modalNovo, setModalNovo] = useState(false);
@@ -79,13 +80,15 @@ export default function TelaResumo() {
     "UNICO" | "PARCELADO" | "INDETERMINADO"
   >("UNICO");
   const [qtdMeses, setQtdMeses] = useState("2");
+  const [tipoValorLanc, setTipoValorLanc] =
+    useState<TipoValorParcelado>("VALOR_PARCELA");
 
   // Modal Transferência entre Bancos
   const [modalTransf, setModalTransf] = useState(false);
   const [trOrigemUuid, setTrOrigemUuid] = useState("");
   const [trDestinoUuid, setTrDestinoUuid] = useState("");
   const [trValorTxt, setTrValorTxt] = useState("");
-  const [trDataTxt, setTrDataTxt] = useState(hojeBr());
+  const [trDataTxt, setTrDataTxt] = useState(isoParaBr(hojeIso()));
   const [trObs, setTrObs] = useState("");
 
   // Modal Alterar Status
@@ -105,8 +108,12 @@ export default function TelaResumo() {
   const fechado = mesEstaFechado(comp);
 
   const carregar = useCallback(async () => {
-    const res = await getDadosMes(comp);
+    const [res, prefOcultar] = await Promise.all([
+      getDadosMes(comp),
+      getOcultarEstornados(),
+    ]);
     setDados(res);
+    setOcultarEstornadosState(prefOcultar);
   }, [comp]);
 
   useFocusEffect(
@@ -114,6 +121,11 @@ export default function TelaResumo() {
       carregar();
     }, [carregar]),
   );
+
+  async function handleAlternarOcultarEstornados(valor: boolean) {
+    setOcultarEstornadosState(valor);
+    await setOcultarEstornados(valor);
+  }
 
   function abrirNovoLancamento() {
     setTipo("DESPESA");
@@ -125,6 +137,7 @@ export default function TelaResumo() {
     setDataAgend("");
     setFrequencia("UNICO");
     setQtdMeses("2");
+    setTipoValorLanc("VALOR_PARCELA");
     setModalNovo(true);
   }
 
@@ -141,17 +154,20 @@ export default function TelaResumo() {
     setTrOrigemUuid(orig);
     setTrDestinoUuid(dest);
     setTrValorTxt("");
-    setTrDataTxt(hojeBr());
+    setTrDataTxt(isoParaBr(hojeIso()));
     setTrObs("");
     setModalTransf(true);
   }
 
   async function handleConfirmarTransferencia() {
     try {
-      const valor = parseValorBR(trValorTxt);
-      const dataIso = normalizarDataIso(trDataTxt);
+      const valor = parseMoedaInput(trValorTxt);
+      const dataIso = brParaIso(trDataTxt);
       if (!dataIso) {
-        avisar("Data inválida", "Use o formato DD/MM/AAAA ou AAAA-MM-DD.");
+        avisar(
+          "Data inválida",
+          "Informe uma data válida no formato dd/mm/aaaa.",
+        );
         return;
       }
       await transferirEntreBancos({
@@ -174,7 +190,7 @@ export default function TelaResumo() {
 
   function handleMudarVencNovo(txt: string) {
     setDataVenc(txt);
-    const iso = normalizarDataIso(txt);
+    const iso = brParaIso(txt);
     if (iso) {
       const dia = Number(iso.split("-")[2]);
       if (!Number.isNaN(dia)) {
@@ -185,22 +201,16 @@ export default function TelaResumo() {
 
   async function handleSalvarNovo() {
     try {
-      const valor = parseValorBR(valorTxt);
-      const vencIso = dataVenc.trim() ? normalizarDataIso(dataVenc) : null;
-      const agendIso = dataAgend.trim() ? normalizarDataIso(dataAgend) : null;
+      const valor = parseMoedaInput(valorTxt);
+      const vencIso = dataVenc.trim() ? brParaIso(dataVenc) : null;
+      const agendIso = dataAgend.trim() ? brParaIso(dataAgend) : null;
 
       if (dataVenc.trim() && !vencIso) {
-        avisar(
-          "Data inválida",
-          "Use o formato DD/MM/AAAA ou AAAA-MM-DD no vencimento.",
-        );
+        avisar("Data inválida", "Informe o vencimento no formato dd/mm/aaaa.");
         return;
       }
       if (dataAgend.trim() && !agendIso) {
-        avisar(
-          "Data inválida",
-          "Use o formato DD/MM/AAAA ou AAAA-MM-DD no agendamento.",
-        );
+        avisar("Data inválida", "Informe o agendamento no formato dd/mm/aaaa.");
         return;
       }
 
@@ -213,6 +223,7 @@ export default function TelaResumo() {
         status,
         frequencia,
         qtd_meses: Number(qtdMeses) || 2,
+        tipo_valor: tipoValorLanc,
         data_agendamento: agendIso,
         data_vencimento: vencIso,
         conta_sync_uuid: dados?.contaPadrao?.sync_uuid ?? null,
@@ -228,21 +239,21 @@ export default function TelaResumo() {
     if (fechado || item.eh_transferencia === 1) return;
     setItemStatus(item);
     setStStatus(item.status);
-    setStAgend(item.data_agendamento ?? "");
-    setStVenc(item.data_vencimento ?? "");
+    setStAgend(isoParaBr(item.data_agendamento));
+    setStVenc(isoParaBr(item.data_vencimento));
   }
 
   async function handleSalvarStatus() {
     if (!itemStatus) return;
     try {
-      const agendIso = stAgend.trim() ? normalizarDataIso(stAgend) : null;
-      const vencIso = stVenc.trim() ? normalizarDataIso(stVenc) : null;
+      const agendIso = stAgend.trim() ? brParaIso(stAgend) : null;
+      const vencIso = stVenc.trim() ? brParaIso(stVenc) : null;
       if (stAgend.trim() && !agendIso) {
-        avisar("Data inválida", "Data de agendamento inválida.");
+        avisar("Data inválida", "Data de agendamento inválida (dd/mm/aaaa).");
         return;
       }
       if (stVenc.trim() && !vencIso) {
-        avisar("Data inválida", "Data de vencimento inválida.");
+        avisar("Data inválida", "Data de vencimento inválida (dd/mm/aaaa).");
         return;
       }
       await alterarStatusLancamento({
@@ -274,62 +285,144 @@ export default function TelaResumo() {
     }
   }
 
+  const idsEstornados = useMemo(
+    () => identificarLancamentosEstornados(dados?.lancamentos ?? []),
+    [dados?.lancamentos],
+  );
+
+  const previaNovoLanc = useMemo(() => {
+    if (frequencia !== "PARCELADO") return "";
+    const val = parseMoedaInput(valorTxt);
+    const qtd = Math.max(2, parseInt(qtdMeses || "2", 10) || 2);
+    return gerarPreviaParcelas(val, qtd, tipoValorLanc);
+  }, [frequencia, valorTxt, qtdMeses, tipoValorLanc]);
+
   function renderLinhaLancamento(l: Lancamento) {
+    const ehEstorno = l.valor < 0;
+    const jaEstornado = !ehEstorno && idsEstornados.has(l.sync_uuid);
+    const envolvidoEstorno = ehEstorno || jaEstornado;
+
+    if (ocultarEstornados && envolvidoEstorno) {
+      return null;
+    }
+
     const cor = COR_BADGE[l.status] ?? COR_BADGE.PENDENTE;
-    const negativo = l.valor < 0;
     const avisoVenc =
-      !negativo && l.status !== "PAGO"
+      !envolvidoEstorno && l.status !== "PAGO"
         ? verificarDataNaoUtil(l.data_vencimento)
         : null;
+    const avisoAgend =
+      !envolvidoEstorno && l.status === "AGENDADO"
+        ? verificarDataNaoUtil(l.data_agendamento)
+        : null;
+
+    const estiloLinha = envolvidoEstorno
+      ? styles.rowEstorno
+      : l.status === "PAGO"
+        ? styles.rowPago
+        : l.status === "AGENDADO"
+          ? styles.rowAgendado
+          : null;
 
     return (
-      <View
-        key={l.sync_uuid}
-        style={[styles.rowItem, negativo && styles.rowEstorno]}
-      >
+      <View key={l.sync_uuid} style={[styles.rowItem, estiloLinha]}>
         <View style={{ flex: 1, paddingRight: 8 }}>
-          <Text style={[styles.itemDesc, negativo && styles.textoEstorno]}>
-            {l.descricao}
-          </Text>
+          <View style={styles.descLinha}>
+            <Text
+              style={[styles.itemDesc, envolvidoEstorno && styles.textoEstorno]}
+            >
+              {l.descricao}
+            </Text>
+            {jaEstornado ? (
+              <View
+                style={styles.badgeEstornado}
+                {...webTooltip("Lançamento já estornado neste mês")}
+              >
+                <Text style={styles.badgeEstornadoText}>Estornado</Text>
+              </View>
+            ) : null}
+          </View>
+
           <View style={styles.metaRow}>
             {l.data_vencimento ? (
-              <Text style={styles.metaText}>
+              <Text
+                style={[
+                  styles.metaText,
+                  envolvidoEstorno && styles.metaEstorno,
+                ]}
+              >
                 Venc: {formatarDataCurta(l.data_vencimento)}
               </Text>
             ) : null}
             {l.data_agendamento ? (
-              <Text style={styles.metaText}>
+              <Text
+                style={[
+                  styles.metaText,
+                  envolvidoEstorno && styles.metaEstorno,
+                ]}
+              >
                 • Agend: {formatarDataCurta(l.data_agendamento)}
               </Text>
             ) : null}
           </View>
+
           {avisoVenc ? (
-            <Text style={styles.alertaInline}>
-              ⚠ {avisoVenc.motivo} (útil ant.: {avisoVenc.dia_util_curto})
-            </Text>
+            <View
+              {...webTooltip(
+                `${avisoVenc.motivo} — escolha o dia útil anterior (${avisoVenc.dia_util_anterior}) ou posterior (${avisoVenc.dia_util_posterior})`,
+              )}
+            >
+              <Text style={styles.alertaInline}>
+                ⚠ {avisoVenc.motivo} ({avisoVenc.dia_util_curto} ou{" "}
+                {avisoVenc.dia_util_post_curto})
+              </Text>
+            </View>
+          ) : null}
+          {avisoAgend ? (
+            <View
+              {...webTooltip(
+                `Agendamento em ${avisoAgend.motivo} — escolha o dia útil anterior (${avisoAgend.dia_util_anterior}) ou posterior (${avisoAgend.dia_util_posterior})`,
+              )}
+            >
+              <Text style={styles.alertaInline}>
+                ⚠ Agend. em {avisoAgend.motivo} ({avisoAgend.dia_util_curto} ou{" "}
+                {avisoAgend.dia_util_post_curto})
+              </Text>
+            </View>
           ) : null}
         </View>
 
         <View style={styles.rowRight}>
-          <Text style={[styles.itemValor, negativo && styles.textoEstorno]}>
+          <Text
+            style={[styles.itemValor, envolvidoEstorno && styles.textoEstorno]}
+          >
             {brl(l.valor)}
           </Text>
           <View style={styles.acoesRow}>
             <Pressable
               style={[styles.badge, { backgroundColor: cor.bg }]}
               onPress={() => abrirModalStatus(l)}
-              disabled={fechado}
+              disabled={fechado || envolvidoEstorno}
+              {...webTooltip(
+                !fechado && !envolvidoEstorno
+                  ? "Clique para alterar status ou datas (Pendente / Agendado / Pago)"
+                  : undefined,
+              )}
             >
               <Text style={[styles.badgeText, { color: cor.fg }]}>
                 {l.status}
               </Text>
             </Pressable>
-            {!fechado && l.valor > 0 ? (
+            {!fechado && !envolvidoEstorno ? (
               <Pressable
                 style={styles.btnEstorno}
                 onPress={() => abrirModalEstorno(l)}
+                accessibilityLabel="Estornar lançamento"
+                {...webTooltip(
+                  "Estornar lançamento (gera lançamento negativo)",
+                )}
               >
-                <Text style={styles.btnEstornoText}>↩</Text>
+                <Text style={styles.btnEstornoText}>↩ Estornar</Text>
               </Pressable>
             ) : null}
           </View>
@@ -363,6 +456,7 @@ export default function TelaResumo() {
         <Pressable
           style={styles.navBtn}
           onPress={() => setComp(deslocarCompetencia(comp, -1))}
+          {...webTooltip("Mês anterior")}
         >
           <Text style={styles.navBtnText}>«</Text>
         </Pressable>
@@ -372,7 +466,10 @@ export default function TelaResumo() {
             {tituloCompetencia(comp)} ({nomePadrao})
           </Text>
           {comp !== competenciaHoje() ? (
-            <Pressable onPress={() => setComp(competenciaHoje())}>
+            <Pressable
+              onPress={() => setComp(competenciaHoje())}
+              {...webTooltip("Voltar para o mês atual")}
+            >
               <Text style={styles.hojeLink}>Voltar para Hoje</Text>
             </Pressable>
           ) : null}
@@ -381,13 +478,14 @@ export default function TelaResumo() {
         <Pressable
           style={styles.navBtn}
           onPress={() => setComp(deslocarCompetencia(comp, 1))}
+          {...webTooltip("Próximo mês")}
         >
           <Text style={styles.navBtnText}>»</Text>
         </Pressable>
       </View>
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Ação principal ou aviso de mês fechado */}
+        {/* Ação principal + switch ocultar estornados */}
         <View style={styles.topActionRow}>
           {fechado ? (
             <View style={styles.badgeFechado}>
@@ -396,24 +494,45 @@ export default function TelaResumo() {
               </Text>
             </View>
           ) : (
-            <Pressable style={styles.btnNovo} onPress={abrirNovoLancamento}>
+            <Pressable
+              style={styles.btnNovo}
+              onPress={abrirNovoLancamento}
+              {...webTooltip("Incluir nova despesa, receita ou aplicação")}
+            >
               <Text style={styles.btnNovoText}>
                 + Novo Lançamento ({nomePadrao})
               </Text>
             </Pressable>
           )}
+
+          <View
+            style={styles.filtroEstornoRow}
+            {...webTooltip(
+              "Esconde visualmente os lançamentos estornados e seus estornos negativos sem alterar os saldos",
+            )}
+          >
+            <Text style={styles.filtroEstornoLabel}>Ocultar estornados</Text>
+            <Switch
+              value={ocultarEstornados}
+              onValueChange={handleAlternarOcultarEstornados}
+              trackColor={{ false: "#cbd5e1", true: "#86efac" }}
+              thumbColor={ocultarEstornados ? "#198754" : "#f8fafc"}
+            />
+          </View>
         </View>
 
         {/* Alertas de fim de semana / feriado */}
         {dados && dados.alertasDiaNaoUtil.length > 0 ? (
           <View style={styles.alertaBox}>
             <Text style={styles.alertaTitulo}>
-              ⚠ Atenção: data em fim de semana ou feriado
+              ⚠ Atenção: data em fim de semana ou feriado — escolha o dia útil
+              anterior ou posterior conforme o tipo de conta:
             </Text>
             {dados.alertasDiaNaoUtil.map((al, i) => (
               <Text key={i} style={styles.alertaItem}>
                 • {al.descricao} ({al.campo} em {al.aviso.data_br} —{" "}
-                {al.aviso.motivo}) → útil ant.: {al.aviso.dia_util_anterior}
+                {al.aviso.motivo}) → útil ant.: {al.aviso.dia_util_anterior} ou
+                post.: {al.aviso.dia_util_posterior}
               </Text>
             ))}
           </View>
@@ -589,6 +708,7 @@ export default function TelaResumo() {
                   <Pressable
                     style={styles.btnTransferirHeader}
                     onPress={abrirModalTransferencia}
+                    {...webTooltip("Registrar transferência entre dois bancos")}
                   >
                     <Text style={styles.btnTransferirHeaderText}>
                       ⇄ Transferir
@@ -612,7 +732,12 @@ export default function TelaResumo() {
                 </View>
 
                 {dados.resumoBancos.contaPadrao ? (
-                  <View style={styles.bancoPadraoBox}>
+                  <View
+                    style={styles.bancoPadraoBox}
+                    {...webTooltip(
+                      "Banco atualmente em foco na tela principal",
+                    )}
+                  >
                     <View
                       style={{
                         flexDirection: "row",
@@ -624,7 +749,9 @@ export default function TelaResumo() {
                         {dados.resumoBancos.contaPadrao.nome}
                       </Text>
                       <View style={styles.badgePadrao}>
-                        <Text style={styles.badgePadraoText}>Padrão</Text>
+                        <Text style={styles.badgePadraoText}>
+                          {dados.ehPadraoGlobal ? "Padrão" : "Seu banco"}
+                        </Text>
                       </View>
                     </View>
                     <Text
@@ -658,6 +785,9 @@ export default function TelaResumo() {
                               params: { conta_uuid: bSec.sync_uuid, comp },
                             })
                           }
+                          {...webTooltip(
+                            `Abrir extrato e lançamentos de ${bSec.nome}`,
+                          )}
                         >
                           <Text style={styles.bancoSecNome}>{bSec.nome}</Text>
                           <Text
@@ -713,8 +843,9 @@ export default function TelaResumo() {
               </View>
               {despP2.map(renderLinhaLancamento)}
               <Pressable
-                style={styles.rowItem}
+                style={[styles.rowItem, styles.rowPago]}
                 onPress={() => router.push("/(tabs)/diarias")}
+                {...webTooltip("Abrir lista e lançamento de gastos diários")}
               >
                 <View style={{ flex: 1 }}>
                   <Text style={styles.itemDesc}>Gastos Diversos (Diários)</Text>
@@ -771,32 +902,59 @@ export default function TelaResumo() {
                     !ehEstorno &&
                     !!t.transferencia_uuid &&
                     transfEstornadas.has(t.transferencia_uuid);
+                  const envolvidoEstorno = ehEstorno || jaEstornada;
+                  if (ocultarEstornados && envolvidoEstorno) {
+                    return null;
+                  }
                   const valSigned = t.tipo === "RECEITA" ? t.valor : -t.valor;
                   return (
                     <View
                       key={t.sync_uuid}
                       style={[
                         styles.rowItem,
-                        (ehEstorno || jaEstornada) && styles.rowEstorno,
+                        envolvidoEstorno
+                          ? styles.rowEstorno
+                          : styles.rowTransferencia,
                       ]}
                     >
                       <View style={{ flex: 1, paddingRight: 8 }}>
-                        <Text
-                          style={[
-                            styles.itemDesc,
-                            (ehEstorno || jaEstornada) && styles.textoEstorno,
-                          ]}
-                        >
-                          {t.descricao}
-                          {jaEstornada ? " (Estornada)" : ""}
-                        </Text>
+                        <View style={styles.descLinha}>
+                          <Text
+                            style={[
+                              styles.itemDesc,
+                              envolvidoEstorno && styles.textoEstorno,
+                            ]}
+                          >
+                            {t.descricao}
+                          </Text>
+                          {jaEstornada ? (
+                            <View
+                              style={styles.badgeEstornado}
+                              {...webTooltip("Transferência já estornada")}
+                            >
+                              <Text style={styles.badgeEstornadoText}>
+                                Estornada
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
                         {t.observacao ? (
-                          <Text style={styles.metaText}>
+                          <Text
+                            style={[
+                              styles.metaText,
+                              envolvidoEstorno && styles.metaEstorno,
+                            ]}
+                          >
                             Obs.: {t.observacao}
                           </Text>
                         ) : null}
                         {t.data_vencimento ? (
-                          <Text style={styles.metaText}>
+                          <Text
+                            style={[
+                              styles.metaText,
+                              envolvidoEstorno && styles.metaEstorno,
+                            ]}
+                          >
                             Data: {formatarDataCurta(t.data_vencimento)}
                           </Text>
                         ) : null}
@@ -806,16 +964,19 @@ export default function TelaResumo() {
                           style={[
                             styles.itemValor,
                             valSigned >= 0 ? styles.pos : styles.neg,
-                            (ehEstorno || jaEstornada) && styles.textoEstorno,
+                            envolvidoEstorno && styles.textoEstorno,
                           ]}
                         >
                           {valSigned >= 0 ? "+" : "-"}
                           {brl(Math.abs(valSigned))}
                         </Text>
-                        {!fechado && !ehEstorno && !jaEstornada ? (
+                        {!fechado && !envolvidoEstorno ? (
                           <Pressable
                             style={styles.btnEstorno}
                             onPress={() => abrirModalEstorno(t)}
+                            {...webTooltip(
+                              "Estornar transferência nos dois bancos (origem e destino)",
+                            )}
                           >
                             <Text style={styles.btnEstornoText}>
                               ↩ Estornar
@@ -850,7 +1011,7 @@ export default function TelaResumo() {
       <Modal visible={modalNovo} transparent animationType="fade">
         <View style={styles.modalOverlay}>
           <View style={styles.modalCard}>
-            <ScrollView>
+            <ScrollView keyboardShouldPersistTaps="handled">
               <Text style={styles.modalTitle}>
                 Novo Lançamento ({nomePadrao} — {tituloCompetencia(comp)})
               </Text>
@@ -921,15 +1082,25 @@ export default function TelaResumo() {
                 value={descricao}
                 onChangeText={setDescricao}
                 placeholder="Ex: Condomínio, Salário..."
+                placeholderTextColor="#9ca3af"
               />
 
-              <Text style={styles.label}>Valor (R$)</Text>
+              <Text style={styles.label}>
+                {frequencia === "PARCELADO"
+                  ? tipoValorLanc === "VALOR_TOTAL"
+                    ? "Valor Total"
+                    : "Valor da Parcela"
+                  : "Valor"}
+              </Text>
               <TextInput
                 style={styles.input}
                 value={valorTxt}
-                onChangeText={setValorTxt}
-                keyboardType="decimal-pad"
-                placeholder="Ex: 350,00"
+                onChangeText={(txt) =>
+                  setValorTxt(formatarMoedaEntrada(txt, false))
+                }
+                keyboardType="number-pad"
+                placeholder="R$ 0,00"
+                placeholderTextColor="#9ca3af"
               />
 
               <Text style={styles.label}>Status</Text>
@@ -952,24 +1123,20 @@ export default function TelaResumo() {
                 ))}
               </View>
 
-              <Text style={styles.label}>Data Vencimento (DD/MM/AAAA)</Text>
-              <TextInput
-                style={styles.input}
+              <Text style={styles.label}>Data Vencimento</Text>
+              <CampoDataBr
                 value={dataVenc}
                 onChangeText={handleMudarVencNovo}
-                placeholder="Opcional — Ex: 15/12/2026"
+                placeholder="dd/mm/aaaa (opcional)"
               />
 
               {status !== "PENDENTE" ? (
                 <>
-                  <Text style={styles.label}>
-                    Data Agendamento (DD/MM/AAAA)
-                  </Text>
-                  <TextInput
-                    style={styles.input}
+                  <Text style={styles.label}>Data Agendamento</Text>
+                  <CampoDataBr
                     value={dataAgend}
                     onChangeText={setDataAgend}
-                    placeholder="Opcional — Ex: 10/12/2026"
+                    placeholder="dd/mm/aaaa (opcional)"
                   />
                 </>
               ) : null}
@@ -996,13 +1163,60 @@ export default function TelaResumo() {
 
               {frequencia === "PARCELADO" ? (
                 <>
-                  <Text style={styles.label}>Qtd. de Meses</Text>
+                  <Text style={styles.label}>Qtd. de Parcelas</Text>
                   <TextInput
                     style={styles.input}
                     value={qtdMeses}
-                    onChangeText={setQtdMeses}
+                    onChangeText={(t) => setQtdMeses(t.replace(/\D/g, ""))}
                     keyboardType="number-pad"
                   />
+
+                  <Text style={styles.label}>O valor informado acima é:</Text>
+                  <View style={styles.chipRow}>
+                    <Pressable
+                      style={[
+                        styles.chip,
+                        { flex: 1, alignItems: "center" },
+                        tipoValorLanc === "VALOR_PARCELA" &&
+                          styles.chipAzulAtivo,
+                      ]}
+                      onPress={() => setTipoValorLanc("VALOR_PARCELA")}
+                    >
+                      <Text
+                        style={[
+                          styles.chipText,
+                          tipoValorLanc === "VALOR_PARCELA" &&
+                            styles.chipTextAtivo,
+                        ]}
+                      >
+                        Valor da Parcela (repetir)
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      style={[
+                        styles.chip,
+                        { flex: 1, alignItems: "center" },
+                        tipoValorLanc === "VALOR_TOTAL" && styles.chipAzulAtivo,
+                      ]}
+                      onPress={() => setTipoValorLanc("VALOR_TOTAL")}
+                    >
+                      <Text
+                        style={[
+                          styles.chipText,
+                          tipoValorLanc === "VALOR_TOTAL" &&
+                            styles.chipTextAtivo,
+                        ]}
+                      >
+                        Valor Total (dividir)
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  {previaNovoLanc ? (
+                    <View style={styles.previaBox}>
+                      <Text style={styles.previaText}>{previaNovoLanc}</Text>
+                    </View>
+                  ) : null}
                 </>
               ) : null}
 
@@ -1026,7 +1240,7 @@ export default function TelaResumo() {
       <Modal visible={modalTransf} transparent animationType="fade">
         <View style={styles.modalOverlay}>
           <View style={styles.modalCard}>
-            <ScrollView>
+            <ScrollView keyboardShouldPersistTaps="handled">
               <Text style={styles.modalTitle}>
                 ⇄ Transferência entre Bancos
               </Text>
@@ -1077,22 +1291,20 @@ export default function TelaResumo() {
                 ))}
               </View>
 
-              <Text style={styles.label}>Valor (R$)</Text>
+              <Text style={styles.label}>Valor</Text>
               <TextInput
                 style={styles.input}
                 value={trValorTxt}
-                onChangeText={setTrValorTxt}
-                keyboardType="decimal-pad"
-                placeholder="Ex: 200,00"
+                onChangeText={(txt) =>
+                  setTrValorTxt(formatarMoedaEntrada(txt, false))
+                }
+                keyboardType="number-pad"
+                placeholder="R$ 0,00"
+                placeholderTextColor="#9ca3af"
               />
 
-              <Text style={styles.label}>Data (DD/MM/AAAA)</Text>
-              <TextInput
-                style={styles.input}
-                value={trDataTxt}
-                onChangeText={setTrDataTxt}
-                placeholder="Ex: 04/12/2026"
-              />
+              <Text style={styles.label}>Data</Text>
+              <CampoDataBr value={trDataTxt} onChangeText={setTrDataTxt} />
 
               <Text style={styles.label}>Observação (opcional)</Text>
               <TextInput
@@ -1100,6 +1312,7 @@ export default function TelaResumo() {
                 value={trObs}
                 onChangeText={setTrObs}
                 placeholder="Ex: PIX para reserva na XP"
+                placeholderTextColor="#9ca3af"
               />
 
               <Text style={[styles.muted, { marginTop: 8, fontSize: 11 }]}>
@@ -1155,25 +1368,13 @@ export default function TelaResumo() {
 
             {stStatus !== "PENDENTE" ? (
               <>
-                <Text style={styles.label}>
-                  Data Agendamento (AAAA-MM-DD ou DD/MM/AAAA)
-                </Text>
-                <TextInput
-                  style={styles.input}
-                  value={stAgend}
-                  onChangeText={setStAgend}
-                />
+                <Text style={styles.label}>Data Agendamento</Text>
+                <CampoDataBr value={stAgend} onChangeText={setStAgend} />
               </>
             ) : null}
 
-            <Text style={styles.label}>
-              Data Vencimento (AAAA-MM-DD ou DD/MM/AAAA)
-            </Text>
-            <TextInput
-              style={styles.input}
-              value={stVenc}
-              onChangeText={setStVenc}
-            />
+            <Text style={styles.label}>Data Vencimento</Text>
+            <CampoDataBr value={stVenc} onChangeText={setStVenc} />
 
             <View style={styles.modalActions}>
               <Pressable
@@ -1293,7 +1494,7 @@ const styles = StyleSheet.create({
   navTitle: { fontSize: 15, fontWeight: "700", color: "#111827" },
   hojeLink: { fontSize: 12, color: "#0d6efd", marginTop: 2 },
   scrollContent: { padding: 12, paddingBottom: 28 },
-  topActionRow: { marginBottom: 10 },
+  topActionRow: { marginBottom: 10, gap: 8 },
   btnNovo: {
     backgroundColor: "#198754",
     paddingVertical: 10,
@@ -1308,6 +1509,18 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   badgeFechadoText: { color: "#fff", fontSize: 13, fontWeight: "600" },
+  filtroEstornoRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    backgroundColor: "#fff",
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: "#e5e7eb",
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+  },
+  filtroEstornoLabel: { fontSize: 12, fontWeight: "600", color: "#4b5563" },
   alertaBox: {
     backgroundColor: "#fff3cd",
     borderColor: "#ffecb5",
@@ -1370,21 +1583,21 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    backgroundColor: "#f8f9fa",
+    backgroundColor: "#fff8db",
     borderWidth: 1,
-    borderColor: "#dee2e6",
+    borderColor: "#f0d57a",
     borderRadius: 6,
     paddingHorizontal: 10,
     paddingVertical: 7,
     marginBottom: 8,
   },
   badgePadrao: {
-    backgroundColor: "#cfe2ff",
+    backgroundColor: "#ffc107",
     paddingHorizontal: 6,
     paddingVertical: 1,
     borderRadius: 99,
   },
-  badgePadraoText: { color: "#084298", fontSize: 10, fontWeight: "700" },
+  badgePadraoText: { color: "#111827", fontSize: 10, fontWeight: "700" },
   bancosSubLabel: { fontSize: 11, color: "#6b7280", marginBottom: 6 },
   bancoSecBtn: {
     flexDirection: "row",
@@ -1438,12 +1651,36 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderBottomWidth: 1,
     borderColor: "#f3f4f6",
+    backgroundColor: "#fff",
   },
-  rowEstorno: { backgroundColor: "#f9fafb" },
+  rowPago: { backgroundColor: "#eefaf1" },
+  rowAgendado: { backgroundColor: "#fffbe6" },
+  rowEstorno: { backgroundColor: "#fdecec" },
+  rowTransferencia: { backgroundColor: "#eef6ff" },
+  descLinha: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 5,
+  },
   itemDesc: { fontSize: 13, color: "#111827", fontWeight: "500" },
-  textoEstorno: { color: "#6b7280", fontStyle: "italic" },
+  textoEstorno: { color: "#842029", fontStyle: "italic" },
+  badgeEstornado: {
+    backgroundColor: "#f8d7da",
+    borderWidth: 1,
+    borderColor: "#f1aeb5",
+    borderRadius: 4,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+  },
+  badgeEstornadoText: {
+    fontSize: 9,
+    fontWeight: "700",
+    color: "#842029",
+  },
   metaRow: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 },
   metaText: { fontSize: 11, color: "#6b7280" },
+  metaEstorno: { color: "#9b4b52" },
   alertaInline: {
     fontSize: 11,
     color: "#997404",
@@ -1466,8 +1703,9 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     paddingHorizontal: 6,
     paddingVertical: 1,
+    backgroundColor: "#fff",
   },
-  btnEstornoText: { fontSize: 11, color: "#b45309", fontWeight: "700" },
+  btnEstornoText: { fontSize: 10, color: "#b45309", fontWeight: "700" },
   subtotalRow: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -1494,6 +1732,15 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   avisoTransfText: { fontSize: 12, color: "#055160" },
+  previaBox: {
+    marginTop: 8,
+    backgroundColor: "#f0f9ff",
+    borderWidth: 1,
+    borderColor: "#bae6fd",
+    borderRadius: 6,
+    padding: 8,
+  },
+  previaText: { fontSize: 12, fontWeight: "600", color: "#0c4a6e" },
   modalOverlay: {
     flex: 1,
     backgroundColor: "rgba(0,0,0,0.45)",
@@ -1525,10 +1772,12 @@ const styles = StyleSheet.create({
   input: {
     borderWidth: 1,
     borderColor: "#cbd5e1",
-    borderRadius: 6,
+    borderRadius: 8,
     paddingHorizontal: 10,
     paddingVertical: 8,
     fontSize: 14,
+    color: "#111827",
+    backgroundColor: "#fff",
   },
   chipRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   chip: {

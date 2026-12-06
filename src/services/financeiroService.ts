@@ -20,6 +20,11 @@ import {
   mesEstaFechado,
   verificarDataNaoUtil,
 } from "./calendarioHelper";
+import {
+  calcularUsoLimiteCartoesNoBanco,
+  TipoValorParcelado,
+  UsoLimiteCartao,
+} from "./cartaoService";
 
 export interface ParcelaDetalhada extends ParcelaCartao {
   descricao: string;
@@ -63,6 +68,7 @@ export interface DadosMes {
   transferencias: Lancamento[];
   diarias: DespesaDiaria[];
   cartoesAtivos: CartaoCredito[];
+  usoLimiteCartoes: Record<string, UsoLimiteCartao>;
   parcelasCartao: ParcelaDetalhada[];
   saldoMesAnterior: number;
   resumoBancos: ResumoBancos;
@@ -104,6 +110,99 @@ export interface DadosMes {
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+function normalizarDescEstorno(desc: string): string {
+  return String(desc || "")
+    .trim()
+    .replace(/^ESTORNO:\s*/i, "")
+    .trim()
+    .toLowerCase();
+}
+
+export function identificarLancamentosEstornados(
+  lancamentos: Lancamento[],
+): Set<string> {
+  const ordenados = [...lancamentos].sort((a, b) =>
+    (a.data_lancamento || "").localeCompare(b.data_lancamento || ""),
+  );
+
+  const chaveLanc = (l: Lancamento): string =>
+    [
+      l.tipo,
+      l.periodo ?? "",
+      l.grupo_id ?? "",
+      normalizarDescEstorno(l.descricao),
+      Math.abs(l.valor).toFixed(2),
+    ].join("|");
+
+  const estornosPorChave: Record<string, number> = {};
+  for (const l of ordenados) {
+    if (l.eh_transferencia !== 1 && l.valor < 0) {
+      const k = chaveLanc(l);
+      estornosPorChave[k] = (estornosPorChave[k] ?? 0) + 1;
+    }
+  }
+
+  const estornados = new Set<string>();
+  for (const l of ordenados) {
+    if (l.eh_transferencia !== 1 && l.valor > 0) {
+      const k = chaveLanc(l);
+      if ((estornosPorChave[k] ?? 0) > 0) {
+        estornados.add(l.sync_uuid);
+        estornosPorChave[k]--;
+      }
+    }
+  }
+
+  return estornados;
+}
+
+export function identificarParcelasEstornadas(
+  parcelas: ParcelaDetalhada[],
+): Set<string> {
+  const ordenadas = [...parcelas].sort((a, b) =>
+    (a.atualizado_em || "").localeCompare(b.atualizado_em || ""),
+  );
+
+  const chaveParc = (p: ParcelaDetalhada): string =>
+    [
+      p.cartao_sync_uuid,
+      normalizarDescEstorno(p.descricao),
+      p.numero_parcela,
+      p.total_parcelas,
+      Math.abs(p.valor_parcela).toFixed(2),
+    ].join("|");
+
+  const estornosPorChave: Record<string, number> = {};
+  for (const p of ordenadas) {
+    if (p.valor_parcela < 0) {
+      const k = chaveParc(p);
+      estornosPorChave[k] = (estornosPorChave[k] ?? 0) + 1;
+    }
+  }
+
+  const estornadas = new Set<string>();
+  for (const p of ordenadas) {
+    if (p.valor_parcela > 0) {
+      const k = chaveParc(p);
+      if ((estornosPorChave[k] ?? 0) > 0) {
+        estornadas.add(p.sync_uuid);
+        estornosPorChave[k]--;
+      }
+    }
+  }
+
+  return estornadas;
+}
+
+export async function getOcultarEstornados(): Promise<boolean> {
+  const v = await getConfig("ui_ocultar_estornados", "0");
+  return v === "1";
+}
+
+export async function setOcultarEstornados(ocultar: boolean): Promise<void> {
+  await setConfig("ui_ocultar_estornados", ocultar ? "1" : "0");
 }
 
 function ordenarContasAtivas(contas: ContaBancaria[]): ContaBancaria[] {
@@ -329,6 +428,7 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
 
   const lancamentos = todosLancMes.filter((l) => l.eh_transferencia !== 1);
   const transferencias = todosLancMes.filter((l) => l.eh_transferencia === 1);
+  const estornadosSet = identificarLancamentosEstornados(lancamentos);
 
   const diarias = banco.despesas_diarias
     .filter((d) => {
@@ -413,7 +513,7 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
       aplicacao_paga += l.valor;
     }
 
-    if (l.valor > 0 && l.status !== "PAGO") {
+    if (l.valor > 0 && l.status !== "PAGO" && !estornadosSet.has(l.sync_uuid)) {
       const avVenc = verificarDataNaoUtil(l.data_vencimento);
       if (avVenc) {
         alertasDiaNaoUtil.push({
@@ -472,7 +572,7 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
   const disponivel = Math.max(0, round2(limiteCheque - valorUsado));
   const excedido = Math.max(0, round2(valorUsado - limiteCheque));
 
-  // Cartões ativos (priorizando os vinculados à conta em foco) + parcelas do mês
+  // Cartões ativos (priorizando os vinculados à conta em foco) + limite + parcelas do mês
   const cartaoEhFoco = (ct: CartaoCredito): boolean => {
     if (!contaPadrao) return false;
     if (ct.conta_sync_uuid === contaPadrao.sync_uuid) return true;
@@ -487,6 +587,8 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
       if (fA !== fB) return fA - fB;
       return a.nome.localeCompare(b.nome, "pt-BR");
     });
+
+  const usoLimiteCartoes = calcularUsoLimiteCartoesNoBanco(banco, competencia);
 
   const mapaCartoes = new Map(
     banco.cartoes_credito.map((c) => [c.sync_uuid, c]),
@@ -523,6 +625,7 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
     transferencias,
     diarias,
     cartoesAtivos,
+    usoLimiteCartoes,
     parcelasCartao,
     saldoMesAnterior,
     resumoBancos,
@@ -649,6 +752,7 @@ export async function salvarLancamento(params: {
   status: "PENDENTE" | "AGENDADO" | "PAGO";
   frequencia: "UNICO" | "PARCELADO" | "INDETERMINADO";
   qtd_meses: number;
+  tipo_valor?: TipoValorParcelado;
   data_agendamento: string | null;
   data_vencimento: string | null;
   conta_sync_uuid?: string | null;
@@ -658,15 +762,33 @@ export async function salvarLancamento(params: {
     throw new Error("Este mês já está fechado para alterações.");
   }
   const descricao = params.descricao.trim();
-  if (!descricao || params.valor <= 0) {
+  const valorInformado = round2(params.valor);
+  if (!descricao || valorInformado <= 0) {
     throw new Error("Informe descrição e valor válidos.");
   }
 
   let totalRepeticoes = 1;
   if (params.frequencia === "PARCELADO") {
-    totalRepeticoes = Math.max(2, Math.min(120, params.qtd_meses));
+    totalRepeticoes = Math.max(2, Math.min(120, Math.round(params.qtd_meses)));
   } else if (params.frequencia === "INDETERMINADO") {
     totalRepeticoes = 24;
+  }
+
+  const dividirTotal =
+    params.frequencia === "PARCELADO" &&
+    totalRepeticoes > 1 &&
+    params.tipo_valor === "VALOR_TOTAL";
+
+  let valorBase: number;
+  let valorUltima: number;
+  if (dividirTotal) {
+    valorBase =
+      Math.floor((valorInformado * 100) / totalRepeticoes + 1e-9) / 100;
+    const somaBase = round2(valorBase * (totalRepeticoes - 1));
+    valorUltima = round2(valorInformado - somaBase);
+  } else {
+    valorBase = valorInformado;
+    valorUltima = valorInformado;
   }
 
   const grupoId = totalRepeticoes > 1 ? gerarUuid().replace(/-/g, "") : null;
@@ -692,6 +814,7 @@ export async function salvarLancamento(params: {
     const statusFinal = i === 0 ? params.status : "PENDENTE";
     const agendFinal =
       i === 0 && statusFinal !== "PENDENTE" ? params.data_agendamento : null;
+    const valorLinha = i === totalRepeticoes - 1 ? valorUltima : valorBase;
 
     let vencFinal: string | null = null;
     if (diaVenc !== null && !Number.isNaN(diaVenc)) {
@@ -707,7 +830,7 @@ export async function salvarLancamento(params: {
       tipo: params.tipo,
       periodo: params.tipo === "DESPESA" ? (params.periodo ?? "ATE_25") : null,
       descricao: descFinal,
-      valor: round2(params.valor),
+      valor: round2(valorLinha),
       status: statusFinal,
       frequencia: params.frequencia,
       data_lancamento: agora,

@@ -1,10 +1,12 @@
-//   src/services/calendarioHelper.ts
+// src/services/calendarioHelper.ts
 
 export interface AvisoDataNaoUtil {
   data_br: string;
   motivo: string;
   dia_util_anterior: string;
   dia_util_curto: string;
+  dia_util_posterior: string;
+  dia_util_post_curto: string;
 }
 
 function calcularPascoa(ano: number): Date {
@@ -45,17 +47,27 @@ function formatarCurto(dt: Date): string {
   return `${d}/${m}`;
 }
 
-function feriadosNacionais(ano: number): Record<string, string> {
+function deslocarDias(base: Date, delta: number): Date {
+  const dt = new Date(base);
+  dt.setDate(dt.getDate() + delta);
+  return dt;
+}
+
+function feriadosAno(ano: number): Record<string, string> {
   const pascoa = calcularPascoa(ano);
-  const sextaSanta = new Date(pascoa);
-  sextaSanta.setDate(pascoa.getDate() - 2);
 
   return {
     [`${ano}-01-01`]: "Confraternização Universal",
-    [formatarIsoLocal(sextaSanta)]: "Sexta-Feira Santa",
+    [`${ano}-01-26`]: "Aniversário de Santos",
+    [formatarIsoLocal(deslocarDias(pascoa, -48))]: "Carnaval (Segunda)",
+    [formatarIsoLocal(deslocarDias(pascoa, -47))]: "Carnaval (Terça)",
+    [formatarIsoLocal(deslocarDias(pascoa, -2))]: "Sexta-Feira Santa",
     [`${ano}-04-21`]: "Tiradentes",
     [`${ano}-05-01`]: "Dia do Trabalho",
+    [formatarIsoLocal(deslocarDias(pascoa, 60))]: "Corpus Christi",
+    [`${ano}-07-09`]: "Revolução Constitucionalista (SP)",
     [`${ano}-09-07`]: "Independência do Brasil",
+    [`${ano}-09-08`]: "Nossa Sra. do Monte Serrat",
     [`${ano}-10-12`]: "Nossa Sra. Aparecida",
     [`${ano}-11-02`]: "Finados",
     [`${ano}-11-15`]: "Proclamação da República",
@@ -66,12 +78,15 @@ function feriadosNacionais(ano: number): Record<string, string> {
 
 function motivoNaoUtil(dt: Date): string | null {
   const iso = formatarIsoLocal(dt);
-  const feriados = feriadosNacionais(dt.getFullYear());
-  if (feriados[iso]) return feriados[iso];
+  const feriados = feriadosAno(dt.getFullYear());
   const diaSemana = dt.getDay();
-  if (diaSemana === 0) return "Domingo";
-  if (diaSemana === 6) return "Sábado";
-  return null;
+
+  const partes: string[] = [];
+  if (diaSemana === 6) partes.push("Sábado");
+  else if (diaSemana === 0) partes.push("Domingo");
+  if (feriados[iso]) partes.push(feriados[iso]);
+
+  return partes.length > 0 ? partes.join(" / ") : null;
 }
 
 export function verificarDataNaoUtil(
@@ -88,11 +103,18 @@ export function verificarDataNaoUtil(
     utilAnt.setDate(utilAnt.getDate() - 1);
   } while (motivoNaoUtil(utilAnt) !== null);
 
+  const utilPost = new Date(dt);
+  do {
+    utilPost.setDate(utilPost.getDate() + 1);
+  } while (motivoNaoUtil(utilPost) !== null);
+
   return {
     data_br: formatarBr(dt),
     motivo,
     dia_util_anterior: formatarBr(utilAnt),
     dia_util_curto: formatarCurto(utilAnt),
+    dia_util_posterior: formatarBr(utilPost),
+    dia_util_post_curto: formatarCurto(utilPost),
   };
 }
 

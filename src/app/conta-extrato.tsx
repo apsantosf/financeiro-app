@@ -1,60 +1,52 @@
 // src/app/conta-extrato.tsx
 
 import {
-    Stack,
-    useFocusEffect,
-    useLocalSearchParams,
-    useRouter,
+  Stack,
+  useFocusEffect,
+  useLocalSearchParams,
+  useRouter,
 } from "expo-router";
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
-    Modal,
-    Pressable,
-    ScrollView,
-    StyleSheet,
-    Text,
-    TextInput,
-    View,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  View,
 } from "react-native";
+import { CampoDataBr } from "../components/CampoDataBr";
 import { Lancamento } from "../database/db";
 import {
-    competenciaHoje,
-    deslocarCompetencia,
-    mesEstaFechado,
-    tituloCompetencia,
+  competenciaHoje,
+  deslocarCompetencia,
+  hojeIso,
+  mesEstaFechado,
+  tituloCompetencia,
 } from "../services/calendarioHelper";
 import {
-    alterarStatusLancamento,
-    ContaComSaldo,
-    estornarLancamento,
-    ExtratoConta,
-    getExtratoConta,
-    getResumoBancos,
-    salvarLancamento,
-    transferirEntreBancos,
+  alterarStatusLancamento,
+  ContaComSaldo,
+  estornarLancamento,
+  ExtratoConta,
+  getExtratoConta,
+  getOcultarEstornados,
+  getResumoBancos,
+  identificarLancamentosEstornados,
+  salvarLancamento,
+  setOcultarEstornados,
+  transferirEntreBancos,
 } from "../services/financeiroService";
-import { avisar, brl, parseValorBR } from "../utils/ui";
-
-function normalizarDataIso(texto: string): string | null {
-  const limpo = texto.trim();
-  if (!limpo) return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(limpo)) return limpo;
-  const m = limpo.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-  if (m) return `${m[3]}-${m[2]}-${m[1]}`;
-  return null;
-}
-
-function hojeBr(): string {
-  const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
-}
-
-function formatarDataBr(iso: string | null): string {
-  if (!iso || iso.length < 10) return "";
-  const [y, m, d] = iso.slice(0, 10).split("-");
-  return `${d}/${m}/${y}`;
-}
+import {
+  brParaIso,
+  formatarMoedaEntrada,
+  isoParaBr,
+  parseMoedaInput,
+} from "../utils/mascaras";
+import { webTooltip } from "../utils/tooltip";
+import { avisar, brl } from "../utils/ui";
 
 const COR_BADGE: Record<string, { bg: string; fg: string }> = {
   PAGO: { bg: "#198754", fg: "#fff" },
@@ -72,6 +64,7 @@ export default function TelaExtratoConta() {
   );
   const [extrato, setExtrato] = useState<ExtratoConta | null>(null);
   const [todasContas, setTodasContas] = useState<ContaComSaldo[]>([]);
+  const [ocultarEstornados, setOcultarEstornadosState] = useState(false);
 
   // Modal Novo Lançamento na Conta
   const [modalNovo, setModalNovo] = useState(false);
@@ -83,7 +76,7 @@ export default function TelaExtratoConta() {
   );
   const [descricao, setDescricao] = useState("");
   const [valorTxt, setValorTxt] = useState("");
-  const [dataTxt, setDataTxt] = useState(hojeBr());
+  const [dataTxt, setDataTxt] = useState(isoParaBr(hojeIso()));
   const [obsTxt, setObsTxt] = useState("");
 
   // Modal Transferência
@@ -91,7 +84,7 @@ export default function TelaExtratoConta() {
   const [trOrigemUuid, setTrOrigemUuid] = useState("");
   const [trDestinoUuid, setTrDestinoUuid] = useState("");
   const [trValorTxt, setTrValorTxt] = useState("");
-  const [trDataTxt, setTrDataTxt] = useState(hojeBr());
+  const [trDataTxt, setTrDataTxt] = useState(isoParaBr(hojeIso()));
   const [trObs, setTrObs] = useState("");
 
   // Modal Alterar Status
@@ -107,12 +100,14 @@ export default function TelaExtratoConta() {
 
   const carregar = useCallback(async () => {
     if (!contaUuid) return;
-    const [ext, resBancos] = await Promise.all([
+    const [ext, resBancos, prefOcultar] = await Promise.all([
       getExtratoConta(contaUuid, comp),
       getResumoBancos(comp),
+      getOcultarEstornados(),
     ]);
     setExtrato(ext);
     setTodasContas(resBancos.todasContas);
+    setOcultarEstornadosState(prefOcultar);
   }, [contaUuid, comp]);
 
   useFocusEffect(
@@ -121,22 +116,27 @@ export default function TelaExtratoConta() {
     }, [carregar]),
   );
 
+  async function handleAlternarOcultarEstornados(valor: boolean) {
+    setOcultarEstornadosState(valor);
+    await setOcultarEstornados(valor);
+  }
+
   function abrirNovo() {
     setTipo("RECEITA");
     setStatus("PAGO");
     setDescricao("");
     setValorTxt("");
-    setDataTxt(hojeBr());
+    setDataTxt(isoParaBr(hojeIso()));
     setObsTxt("");
     setModalNovo(true);
   }
 
   async function handleSalvarNovo() {
     try {
-      const valor = parseValorBR(valorTxt);
-      const dataIso = dataTxt.trim() ? normalizarDataIso(dataTxt) : null;
+      const valor = parseMoedaInput(valorTxt, false);
+      const dataIso = dataTxt.trim() ? brParaIso(dataTxt) : null;
       if (dataTxt.trim() && !dataIso) {
-        avisar("Data inválida", "Use DD/MM/AAAA ou AAAA-MM-DD.");
+        avisar("Data inválida", "Informe a data no formato dd/mm/aaaa.");
         return;
       }
       const dia = dataIso ? Number(dataIso.split("-")[2]) : 1;
@@ -169,17 +169,20 @@ export default function TelaExtratoConta() {
     setTrOrigemUuid(contaUuid);
     setTrDestinoUuid(dest);
     setTrValorTxt("");
-    setTrDataTxt(hojeBr());
+    setTrDataTxt(isoParaBr(hojeIso()));
     setTrObs("");
     setModalTransf(true);
   }
 
   async function handleConfirmarTransferencia() {
     try {
-      const valor = parseValorBR(trValorTxt);
-      const dataIso = normalizarDataIso(trDataTxt);
+      const valor = parseMoedaInput(trValorTxt, false);
+      const dataIso = brParaIso(trDataTxt);
       if (!dataIso) {
-        avisar("Data inválida", "Use DD/MM/AAAA ou AAAA-MM-DD.");
+        avisar(
+          "Data inválida",
+          "Informe uma data válida no formato dd/mm/aaaa.",
+        );
         return;
       }
       await transferirEntreBancos({
@@ -224,13 +227,47 @@ export default function TelaExtratoConta() {
     }
   }
 
-  const transfEstornadas = new Set(
-    (extrato?.movimentos ?? [])
-      .filter(
-        (m) => m.eh_transferencia === 1 && m.valor < 0 && m.transferencia_uuid,
-      )
-      .map((m) => m.transferencia_uuid as string),
+  const transfEstornadas = useMemo(
+    () =>
+      new Set(
+        (extrato?.movimentos ?? [])
+          .filter(
+            (m) =>
+              m.eh_transferencia === 1 && m.valor < 0 && m.transferencia_uuid,
+          )
+          .map((m) => m.transferencia_uuid as string),
+      ),
+    [extrato?.movimentos],
   );
+
+  const comunsEstornados = useMemo(
+    () => identificarLancamentosEstornados(extrato?.movimentos ?? []),
+    [extrato?.movimentos],
+  );
+
+  const movimentosVisiveis = useMemo(() => {
+    const movs = extrato?.movimentos ?? [];
+    if (!ocultarEstornados) return movs;
+    return movs.filter((m) => {
+      if (m.valor < 0) return false;
+      if (
+        m.eh_transferencia === 1 &&
+        m.transferencia_uuid &&
+        transfEstornadas.has(m.transferencia_uuid)
+      ) {
+        return false;
+      }
+      if (m.eh_transferencia !== 1 && comunsEstornados.has(m.sync_uuid)) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    extrato?.movimentos,
+    ocultarEstornados,
+    transfEstornadas,
+    comunsEstornados,
+  ]);
 
   return (
     <View style={styles.screen}>
@@ -246,13 +283,17 @@ export default function TelaExtratoConta() {
         <Pressable
           style={styles.navBtn}
           onPress={() => setComp(deslocarCompetencia(comp, -1))}
+          {...webTooltip("Mês anterior")}
         >
           <Text style={styles.navBtnText}>«</Text>
         </Pressable>
         <View style={styles.navCenter}>
           <Text style={styles.navTitle}>{tituloCompetencia(comp)}</Text>
           {comp !== competenciaHoje() ? (
-            <Pressable onPress={() => setComp(competenciaHoje())}>
+            <Pressable
+              onPress={() => setComp(competenciaHoje())}
+              {...webTooltip("Voltar para o mês atual")}
+            >
               <Text style={styles.hojeLink}>Voltar para Hoje</Text>
             </Pressable>
           ) : null}
@@ -260,6 +301,7 @@ export default function TelaExtratoConta() {
         <Pressable
           style={styles.navBtn}
           onPress={() => setComp(deslocarCompetencia(comp, 1))}
+          {...webTooltip("Próximo mês")}
         >
           <Text style={styles.navBtnText}>»</Text>
         </Pressable>
@@ -335,6 +377,7 @@ export default function TelaExtratoConta() {
               <Pressable
                 style={[styles.btnAction, { backgroundColor: "#198754" }]}
                 onPress={abrirNovo}
+                {...webTooltip("Registrar nova entrada, saída ou aplicação")}
               >
                 <Text style={styles.btnActionText}>+ Novo Lançamento</Text>
               </Pressable>
@@ -342,6 +385,7 @@ export default function TelaExtratoConta() {
                 <Pressable
                   style={[styles.btnAction, { backgroundColor: "#0d6efd" }]}
                   onPress={abrirTransferencia}
+                  {...webTooltip("Transferir saldo entre dois bancos")}
                 >
                   <Text style={styles.btnActionText}>⇄ Transferir</Text>
                 </Pressable>
@@ -349,52 +393,89 @@ export default function TelaExtratoConta() {
             </View>
           ) : null}
 
+          <View
+            style={styles.filtroEstornoRow}
+            {...webTooltip(
+              "Esconde visualmente os lançamentos estornados e seus estornos negativos sem alterar os saldos",
+            )}
+          >
+            <Text style={styles.filtroEstornoLabel}>Ocultar estornados</Text>
+            <Switch
+              value={ocultarEstornados}
+              onValueChange={handleAlternarOcultarEstornados}
+              trackColor={{ false: "#cbd5e1", true: "#86efac" }}
+              thumbColor={ocultarEstornados ? "#198754" : "#f8fafc"}
+            />
+          </View>
+
           {/* Lista de Movimentações */}
           <View style={styles.card}>
             <View style={[styles.cardHeader, { backgroundColor: "#1f2937" }]}>
               <Text style={styles.cardHeaderWhite}>
-                Movimentações ({extrato.movimentos.length})
+                Movimentações ({movimentosVisiveis.length})
               </Text>
             </View>
-            {extrato.movimentos.length === 0 ? (
+            {movimentosVisiveis.length === 0 ? (
               <Text style={styles.emptyText}>
                 Nenhuma movimentação neste mês.
               </Text>
             ) : (
-              extrato.movimentos.map((m) => {
+              movimentosVisiveis.map((m) => {
                 const ehTransf = m.eh_transferencia === 1;
                 const ehEstorno = m.valor < 0;
                 const jaEstornada =
-                  ehTransf &&
                   !ehEstorno &&
-                  !!m.transferencia_uuid &&
-                  transfEstornadas.has(m.transferencia_uuid);
+                  ((ehTransf &&
+                    !!m.transferencia_uuid &&
+                    transfEstornadas.has(m.transferencia_uuid)) ||
+                    (!ehTransf && comunsEstornados.has(m.sync_uuid)));
+                const envolvidoEstorno = ehEstorno || jaEstornada;
                 const valSigned = m.tipo === "RECEITA" ? m.valor : -m.valor;
                 const cor = COR_BADGE[m.status] ?? COR_BADGE.PENDENTE;
                 const dataRef =
                   m.data_vencimento ?? (m.data_lancamento ?? "").slice(0, 10);
 
+                const estiloLinha = envolvidoEstorno
+                  ? styles.rowEstorno
+                  : ehTransf
+                    ? styles.rowTransferencia
+                    : m.status === "PAGO"
+                      ? styles.rowPago
+                      : m.status === "AGENDADO"
+                        ? styles.rowAgendado
+                        : null;
+
                 return (
-                  <View
-                    key={m.sync_uuid}
-                    style={[
-                      styles.rowItem,
-                      (ehEstorno || jaEstornada) && styles.rowEstorno,
-                    ]}
-                  >
+                  <View key={m.sync_uuid} style={[styles.rowItem, estiloLinha]}>
                     <View style={{ flex: 1, paddingRight: 8 }}>
+                      <View style={styles.descLinha}>
+                        <Text
+                          style={[
+                            styles.itemDesc,
+                            envolvidoEstorno && styles.textoEstorno,
+                          ]}
+                        >
+                          {ehTransf ? "⇄ " : ""}
+                          {m.descricao}
+                        </Text>
+                        {jaEstornada ? (
+                          <View
+                            style={styles.badgeEstornado}
+                            {...webTooltip("Movimentação já estornada")}
+                          >
+                            <Text style={styles.badgeEstornadoText}>
+                              {ehTransf ? "Estornada" : "Estornado"}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
                       <Text
                         style={[
-                          styles.itemDesc,
-                          (ehEstorno || jaEstornada) && styles.textoEstorno,
+                          styles.metaText,
+                          envolvidoEstorno && styles.metaEstorno,
                         ]}
                       >
-                        {ehTransf ? "⇄ " : ""}
-                        {m.descricao}
-                        {jaEstornada ? " (Estornada)" : ""}
-                      </Text>
-                      <Text style={styles.metaText}>
-                        {formatarDataBr(dataRef)}
+                        {isoParaBr(dataRef)}
                         {m.observacao ? ` • Obs.: ${m.observacao}` : ""}
                       </Text>
                     </View>
@@ -403,7 +484,7 @@ export default function TelaExtratoConta() {
                         style={[
                           styles.itemValor,
                           valSigned >= 0 ? styles.pos : styles.neg,
-                          (ehEstorno || jaEstornada) && styles.textoEstorno,
+                          envolvidoEstorno && styles.textoEstorno,
                         ]}
                       >
                         {valSigned >= 0 ? "+" : "-"}
@@ -412,22 +493,35 @@ export default function TelaExtratoConta() {
                       <View style={styles.acoesRow}>
                         <Pressable
                           style={[styles.badge, { backgroundColor: cor.bg }]}
-                          disabled={fechado || ehTransf}
+                          disabled={fechado || ehTransf || envolvidoEstorno}
                           onPress={() => {
                             setItemStatus(m);
                             setStStatus(m.status);
                           }}
+                          {...webTooltip(
+                            !fechado && !ehTransf && !envolvidoEstorno
+                              ? "Clique para alterar status (Pendente / Agendado / Pago)"
+                              : undefined,
+                          )}
                         >
                           <Text style={[styles.badgeText, { color: cor.fg }]}>
                             {m.status}
                           </Text>
                         </Pressable>
-                        {!fechado && m.valor > 0 && !jaEstornada ? (
+                        {!fechado && !envolvidoEstorno ? (
                           <Pressable
                             style={styles.btnEstorno}
                             onPress={() => setItemEstorno(m)}
+                            accessibilityLabel="Estornar lançamento"
+                            {...webTooltip(
+                              ehTransf
+                                ? "Estornar transferência nos dois bancos"
+                                : "Estornar lançamento (gera lançamento negativo)",
+                            )}
                           >
-                            <Text style={styles.btnEstornoText}>↩</Text>
+                            <Text style={styles.btnEstornoText}>
+                              ↩ Estornar
+                            </Text>
                           </Pressable>
                         ) : null}
                       </View>
@@ -444,7 +538,7 @@ export default function TelaExtratoConta() {
       <Modal visible={modalNovo} transparent animationType="fade">
         <View style={styles.modalOverlay}>
           <View style={styles.modalCard}>
-            <ScrollView>
+            <ScrollView keyboardShouldPersistTaps="handled">
               <Text style={styles.modalTitle}>
                 Novo Lançamento — {extrato?.conta.nome}
               </Text>
@@ -501,29 +595,31 @@ export default function TelaExtratoConta() {
                 value={descricao}
                 onChangeText={setDescricao}
                 placeholder="Ex: Rendimento, PIX..."
+                placeholderTextColor="#9ca3af"
               />
 
-              <Text style={styles.label}>Valor (R$)</Text>
+              <Text style={styles.label}>Valor</Text>
               <TextInput
                 style={styles.input}
                 value={valorTxt}
-                onChangeText={setValorTxt}
-                keyboardType="decimal-pad"
-                placeholder="Ex: 150,00"
+                onChangeText={(txt) =>
+                  setValorTxt(formatarMoedaEntrada(txt, false))
+                }
+                keyboardType="number-pad"
+                placeholder="R$ 0,00"
+                placeholderTextColor="#9ca3af"
               />
 
-              <Text style={styles.label}>Data (DD/MM/AAAA)</Text>
-              <TextInput
-                style={styles.input}
-                value={dataTxt}
-                onChangeText={setDataTxt}
-              />
+              <Text style={styles.label}>Data</Text>
+              <CampoDataBr value={dataTxt} onChangeText={setDataTxt} />
 
               <Text style={styles.label}>Observação (opcional)</Text>
               <TextInput
                 style={styles.input}
                 value={obsTxt}
                 onChangeText={setObsTxt}
+                placeholder="Detalhes adicionais"
+                placeholderTextColor="#9ca3af"
               />
 
               <View style={styles.modalActions}>
@@ -546,7 +642,7 @@ export default function TelaExtratoConta() {
       <Modal visible={modalTransf} transparent animationType="fade">
         <View style={styles.modalOverlay}>
           <View style={styles.modalCard}>
-            <ScrollView>
+            <ScrollView keyboardShouldPersistTaps="handled">
               <Text style={styles.modalTitle}>
                 ⇄ Transferência entre Bancos
               </Text>
@@ -597,27 +693,28 @@ export default function TelaExtratoConta() {
                 ))}
               </View>
 
-              <Text style={styles.label}>Valor (R$)</Text>
+              <Text style={styles.label}>Valor</Text>
               <TextInput
                 style={styles.input}
                 value={trValorTxt}
-                onChangeText={setTrValorTxt}
-                keyboardType="decimal-pad"
-                placeholder="Ex: 200,00"
+                onChangeText={(txt) =>
+                  setTrValorTxt(formatarMoedaEntrada(txt, false))
+                }
+                keyboardType="number-pad"
+                placeholder="R$ 0,00"
+                placeholderTextColor="#9ca3af"
               />
 
-              <Text style={styles.label}>Data (DD/MM/AAAA)</Text>
-              <TextInput
-                style={styles.input}
-                value={trDataTxt}
-                onChangeText={setTrDataTxt}
-              />
+              <Text style={styles.label}>Data</Text>
+              <CampoDataBr value={trDataTxt} onChangeText={setTrDataTxt} />
 
               <Text style={styles.label}>Observação (opcional)</Text>
               <TextInput
                 style={styles.input}
                 value={trObs}
                 onChangeText={setTrObs}
+                placeholder="Ex: PIX para cobrir fatura"
+                placeholderTextColor="#9ca3af"
               />
 
               <View style={styles.modalActions}>
@@ -756,7 +853,7 @@ const styles = StyleSheet.create({
   mutedSmall: { fontSize: 11, color: "#6b7280", marginBottom: 2 },
   resumoVal: { fontSize: 15, fontWeight: "800", color: "#111827" },
   smallBold: { fontSize: 11, fontWeight: "700", color: "#111827" },
-  actionRow: { flexDirection: "row", gap: 8, marginBottom: 10 },
+  actionRow: { flexDirection: "row", gap: 8, marginBottom: 8 },
   btnAction: {
     flex: 1,
     paddingVertical: 9,
@@ -764,6 +861,19 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   btnActionText: { color: "#fff", fontWeight: "700", fontSize: 13 },
+  filtroEstornoRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    backgroundColor: "#fff",
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: "#e5e7eb",
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    marginBottom: 10,
+  },
+  filtroEstornoLabel: { fontSize: 12, fontWeight: "600", color: "#4b5563" },
   card: {
     backgroundColor: "#fff",
     borderRadius: 10,
@@ -786,11 +896,35 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderBottomWidth: 1,
     borderColor: "#f3f4f6",
+    backgroundColor: "#fff",
   },
-  rowEstorno: { backgroundColor: "#f9fafb" },
+  rowPago: { backgroundColor: "#eefaf1" },
+  rowAgendado: { backgroundColor: "#fffbe6" },
+  rowEstorno: { backgroundColor: "#fdecec" },
+  rowTransferencia: { backgroundColor: "#eef6ff" },
+  descLinha: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 5,
+  },
   itemDesc: { fontSize: 13, color: "#111827", fontWeight: "500" },
-  textoEstorno: { color: "#6b7280", fontStyle: "italic" },
+  textoEstorno: { color: "#842029", fontStyle: "italic" },
+  badgeEstornado: {
+    backgroundColor: "#f8d7da",
+    borderWidth: 1,
+    borderColor: "#f1aeb5",
+    borderRadius: 4,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+  },
+  badgeEstornadoText: {
+    fontSize: 9,
+    fontWeight: "700",
+    color: "#842029",
+  },
   metaText: { fontSize: 11, color: "#6b7280", marginTop: 2 },
+  metaEstorno: { color: "#9b4b52" },
   rowRight: { alignItems: "flex-end" },
   itemValor: { fontSize: 13, fontWeight: "700", marginBottom: 4 },
   acoesRow: { flexDirection: "row", alignItems: "center", gap: 6 },
@@ -802,8 +936,9 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     paddingHorizontal: 6,
     paddingVertical: 1,
+    backgroundColor: "#fff",
   },
-  btnEstornoText: { fontSize: 11, color: "#b45309", fontWeight: "700" },
+  btnEstornoText: { fontSize: 10, color: "#b45309", fontWeight: "700" },
   emptyText: {
     textAlign: "center",
     color: "#6b7280",
@@ -854,10 +989,12 @@ const styles = StyleSheet.create({
   input: {
     borderWidth: 1,
     borderColor: "#cbd5e1",
-    borderRadius: 6,
+    borderRadius: 8,
     paddingHorizontal: 10,
     paddingVertical: 8,
     fontSize: 14,
+    color: "#111827",
+    backgroundColor: "#fff",
   },
   chipRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   chip: {

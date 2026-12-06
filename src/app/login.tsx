@@ -1,4 +1,4 @@
-//    src/app/login.tsx
+// src/app/login.tsx
 
 import { useRouter } from "expo-router";
 import { useEffect, useState } from "react";
@@ -9,9 +9,9 @@ import {
   Pressable,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from "react-native";
+import { CampoSenha } from "../components/CampoSenha";
 import {
   definirSenha,
   marcarDesbloqueado,
@@ -91,25 +91,25 @@ export default function TelaSenhaUnica() {
         )}
 
         <Text style={styles.label}>Senha</Text>
-        <TextInput
-          style={styles.input}
-          secureTextEntry
+        <CampoSenha
+          style={styles.campo}
           value={senha}
           onChangeText={setSenha}
           placeholder="Mínimo 4 caracteres"
           onSubmitEditing={jaTemSenha ? handleSubmit : undefined}
+          returnKeyType={jaTemSenha ? "done" : "next"}
         />
 
         {!jaTemSenha && (
           <>
             <Text style={styles.label}>Confirmar Senha</Text>
-            <TextInput
-              style={styles.input}
-              secureTextEntry
+            <CampoSenha
+              style={styles.campo}
               value={confirmacao}
               onChangeText={setConfirmacao}
               placeholder="Repita a senha"
               onSubmitEditing={handleSubmit}
+              returnKeyType="done"
             />
           </>
         )}
@@ -138,6 +138,9 @@ const styles = StyleSheet.create({
     padding: 24,
     borderWidth: 1,
     borderColor: "#e2e8f0",
+    width: "100%",
+    maxWidth: 420,
+    alignSelf: "center",
   },
   titulo: {
     fontSize: 22,
@@ -153,15 +156,8 @@ const styles = StyleSheet.create({
     marginBottom: 20,
   },
   label: { fontSize: 13, fontWeight: "600", color: "#374151", marginBottom: 4 },
-  input: {
-    borderWidth: 1,
-    borderColor: "#cbd5e1",
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 15,
+  campo: {
     marginBottom: 14,
-    backgroundColor: "#fff",
   },
   botao: {
     backgroundColor: "#198754",
