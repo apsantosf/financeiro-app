@@ -1,8 +1,14 @@
 // src/services/syncService.ts
 
-import { getConfig, lerBanco, salvarBanco, setConfig } from "../database/db";
+import {
+  getConfig,
+  lerBanco,
+  normalizarPeriodo,
+  salvarBanco,
+  setConfig,
+} from "../database/db";
 
-const SYNC_SCHEMA_VERSION = "2";
+const SYNC_SCHEMA_VERSION = "3";
 
 export interface ResultadoVinculo {
   id: number;
@@ -63,12 +69,14 @@ const normConta = (c: any) => ({
 
 const normLanc = (l: any) => ({
   ...l,
+  periodo: normalizarPeriodo(l.periodo),
   valor: Number(l.valor ?? 0),
   cartao_sync_uuid: l.cartao_sync_uuid ?? null,
   conta_sync_uuid: l.conta_sync_uuid ?? null,
   eh_transferencia: Number(l.eh_transferencia ?? 0),
   transferencia_uuid: l.transferencia_uuid ?? null,
   observacao: l.observacao ?? null,
+  excluido_em: l.excluido_em ?? null,
 });
 
 const normDiaria = (d: any) => ({
@@ -140,7 +148,7 @@ export async function sincronizarAgora(): Promise<ResultadoSync> {
     );
   }
 
-  // Se o esquema local mudou (ex.: v1.2.0), força pull completo nesta rodada
+  // Se o esquema local mudou, força pull completo nesta rodada
   const precisaFullPull = schemaSalvo !== SYNC_SCHEMA_VERSION;
   const ultimoSyncEfetivo = precisaFullPull ? null : ultimoSyncUtc || null;
 

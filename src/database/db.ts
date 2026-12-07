@@ -3,6 +3,14 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Crypto from "expo-crypto";
 
+export type PeriodoDespesa = "ATE_15" | "APOS_15";
+
+export function normalizarPeriodo(valor: unknown): PeriodoDespesa | null {
+  if (valor === "ATE_15" || valor === "ATE_25") return "ATE_15";
+  if (valor === "APOS_15" || valor === "APOS_25") return "APOS_15";
+  return null;
+}
+
 export interface ContaBancaria {
   sync_uuid: string;
   nome: string;
@@ -33,7 +41,7 @@ export interface Lancamento {
   grupo_id: string | null;
   competencia: string; // YYYY-MM
   tipo: "DESPESA" | "RECEITA" | "APLICACAO";
-  periodo: "ATE_25" | "APOS_25" | null;
+  periodo: PeriodoDespesa | null;
   descricao: string;
   valor: number;
   status: "PENDENTE" | "AGENDADO" | "PAGO";
@@ -46,6 +54,7 @@ export interface Lancamento {
   eh_transferencia: number; // 1 ou 0
   transferencia_uuid: string | null;
   observacao: string | null;
+  excluido_em: string | null;
   atualizado_em: string;
   pendente_sync: number;
 }
@@ -155,12 +164,14 @@ export async function lerBanco(): Promise<BancoLocal> {
     const lancamentos: Lancamento[] = (parsed.lancamentos ?? []).map(
       (l: any) => ({
         ...l,
+        periodo: normalizarPeriodo(l.periodo),
         valor: Number(l.valor ?? 0),
         cartao_sync_uuid: l.cartao_sync_uuid ?? null,
         conta_sync_uuid: l.conta_sync_uuid ?? null,
         eh_transferencia: Number(l.eh_transferencia ?? 0),
         transferencia_uuid: l.transferencia_uuid ?? null,
         observacao: l.observacao ?? null,
+        excluido_em: l.excluido_em ?? null,
         pendente_sync: Number(l.pendente_sync ?? 0),
       }),
     );

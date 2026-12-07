@@ -27,10 +27,13 @@ import { TipoValorParcelado } from "../../services/cartaoService";
 import {
   alterarStatusLancamento,
   DadosMes,
+  editarLancamento,
   estornarLancamento,
+  excluirLancamento,
   getDadosMes,
   getOcultarEstornados,
   identificarLancamentosEstornados,
+  podeEditarOuExcluirLancamento,
   salvarLancamento,
   setOcultarEstornados,
   transferirEntreBancos,
@@ -40,6 +43,7 @@ import {
   formatarMoedaEntrada,
   gerarPreviaParcelas,
   isoParaBr,
+  numeroParaMoedaInput,
   parseMoedaInput,
 } from "../../utils/mascaras";
 import { webTooltip } from "../../utils/tooltip";
@@ -68,7 +72,6 @@ export default function TelaResumo() {
   const [tipo, setTipo] = useState<"DESPESA" | "RECEITA" | "APLICACAO">(
     "DESPESA",
   );
-  const [periodo, setPeriodo] = useState<"ATE_25" | "APOS_25">("ATE_25");
   const [descricao, setDescricao] = useState("");
   const [valorTxt, setValorTxt] = useState("");
   const [status, setStatus] = useState<"PENDENTE" | "AGENDADO" | "PAGO">(
@@ -82,6 +85,29 @@ export default function TelaResumo() {
   const [qtdMeses, setQtdMeses] = useState("2");
   const [tipoValorLanc, setTipoValorLanc] =
     useState<TipoValorParcelado>("VALOR_PARCELA");
+
+  // Modal Editar Lançamento
+  const [itemEdicao, setItemEdicao] = useState<Lancamento | null>(null);
+  const [edTipo, setEdTipo] = useState<"DESPESA" | "RECEITA" | "APLICACAO">(
+    "DESPESA",
+  );
+  const [edDescricao, setEdDescricao] = useState("");
+  const [edValorTxt, setEdValorTxt] = useState("");
+  const [edStatus, setEdStatus] = useState<"PENDENTE" | "AGENDADO" | "PAGO">(
+    "PENDENTE",
+  );
+  const [edDataVenc, setEdDataVenc] = useState("");
+  const [edDataAgend, setEdDataAgend] = useState("");
+  const [edObs, setEdObs] = useState("");
+  const [escopoEdicao, setEscopoEdicao] = useState<"UNICO" | "FUTUROS">(
+    "UNICO",
+  );
+
+  // Modal Excluir Lançamento
+  const [itemExclusao, setItemExclusao] = useState<Lancamento | null>(null);
+  const [escopoExclusao, setEscopoExclusao] = useState<"UNICO" | "FUTUROS">(
+    "UNICO",
+  );
 
   // Modal Transferência entre Bancos
   const [modalTransf, setModalTransf] = useState(false);
@@ -129,7 +155,6 @@ export default function TelaResumo() {
 
   function abrirNovoLancamento() {
     setTipo("DESPESA");
-    setPeriodo("ATE_25");
     setDescricao("");
     setValorTxt("");
     setStatus("PENDENTE");
@@ -139,6 +164,77 @@ export default function TelaResumo() {
     setQtdMeses("2");
     setTipoValorLanc("VALOR_PARCELA");
     setModalNovo(true);
+  }
+
+  function abrirModalEdicao(item: Lancamento) {
+    setItemEdicao(item);
+    setEdTipo(item.tipo);
+    setEdDescricao(item.descricao);
+    setEdValorTxt(numeroParaMoedaInput(item.valor, false));
+    setEdStatus(item.status);
+    setEdDataVenc(isoParaBr(item.data_vencimento));
+    setEdDataAgend(isoParaBr(item.data_agendamento));
+    setEdObs(item.observacao ?? "");
+    setEscopoEdicao("UNICO");
+  }
+
+  async function handleSalvarEdicao() {
+    if (!itemEdicao) return;
+    try {
+      const valor = parseMoedaInput(edValorTxt, false);
+      const vencIso = edDataVenc.trim() ? brParaIso(edDataVenc) : null;
+      const agendIso = edDataAgend.trim() ? brParaIso(edDataAgend) : null;
+
+      if (edDataVenc.trim() && !vencIso) {
+        avisar("Data inválida", "Informe o vencimento no formato dd/mm/aaaa.");
+        return;
+      }
+      if (edDataAgend.trim() && !agendIso) {
+        avisar("Data inválida", "Informe o agendamento no formato dd/mm/aaaa.");
+        return;
+      }
+
+      const qtd = await editarLancamento({
+        sync_uuid: itemEdicao.sync_uuid,
+        escopo: escopoEdicao,
+        tipo: edTipo,
+        descricao: edDescricao,
+        valor,
+        status: edStatus,
+        data_agendamento: agendIso,
+        data_vencimento: vencIso,
+        observacao: edObs,
+      });
+      setItemEdicao(null);
+      await carregar();
+      if (qtd > 1) {
+        avisar("Atualizado", `${qtd} lançamentos atualizados com sucesso.`);
+      }
+    } catch (e: any) {
+      avisar("Erro", e?.message || "Não foi possível atualizar o lançamento.");
+    }
+  }
+
+  function abrirModalExclusao(item: Lancamento) {
+    setItemExclusao(item);
+    setEscopoExclusao("UNICO");
+  }
+
+  async function handleConfirmarExclusao() {
+    if (!itemExclusao) return;
+    try {
+      const qtd = await excluirLancamento(
+        itemExclusao.sync_uuid,
+        escopoExclusao,
+      );
+      setItemExclusao(null);
+      await carregar();
+      if (qtd > 1) {
+        avisar("Excluído", `${qtd} lançamentos excluídos com sucesso.`);
+      }
+    } catch (e: any) {
+      avisar("Erro", e?.message || "Não foi possível excluir o lançamento.");
+    }
   }
 
   function abrirModalTransferencia() {
@@ -188,17 +284,6 @@ export default function TelaResumo() {
     }
   }
 
-  function handleMudarVencNovo(txt: string) {
-    setDataVenc(txt);
-    const iso = brParaIso(txt);
-    if (iso) {
-      const dia = Number(iso.split("-")[2]);
-      if (!Number.isNaN(dia)) {
-        setPeriodo(dia <= 25 ? "ATE_25" : "APOS_25");
-      }
-    }
-  }
-
   async function handleSalvarNovo() {
     try {
       const valor = parseMoedaInput(valorTxt);
@@ -217,7 +302,6 @@ export default function TelaResumo() {
       await salvarLancamento({
         competencia: comp,
         tipo,
-        periodo: tipo === "DESPESA" ? periodo : null,
         descricao,
         valor,
         status,
@@ -306,6 +390,8 @@ export default function TelaResumo() {
       return null;
     }
 
+    const podeEditarExcluir =
+      !fechado && podeEditarOuExcluirLancamento(l, idsEstornados);
     const cor = COR_BADGE[l.status] ?? COR_BADGE.PENDENTE;
     const avisoVenc =
       !envolvidoEstorno && l.status !== "PAGO"
@@ -413,7 +499,27 @@ export default function TelaResumo() {
                 {l.status}
               </Text>
             </Pressable>
-            {!fechado && !envolvidoEstorno ? (
+
+            {podeEditarExcluir ? (
+              <>
+                <Pressable
+                  style={styles.btnEditar}
+                  onPress={() => abrirModalEdicao(l)}
+                  accessibilityLabel="Editar lançamento"
+                  {...webTooltip("Editar lançamento")}
+                >
+                  <Text style={styles.btnEditarText}>✎ Editar</Text>
+                </Pressable>
+                <Pressable
+                  style={styles.btnExcluir}
+                  onPress={() => abrirModalExclusao(l)}
+                  accessibilityLabel="Excluir lançamento"
+                  {...webTooltip("Excluir lançamento")}
+                >
+                  <Text style={styles.btnExcluirText}>✕ Excluir</Text>
+                </Pressable>
+              </>
+            ) : !fechado && !envolvidoEstorno ? (
               <Pressable
                 style={styles.btnEstorno}
                 onPress={() => abrirModalEstorno(l)}
@@ -434,11 +540,11 @@ export default function TelaResumo() {
   const nomePadrao = dados?.contaPadrao?.nome ?? "Principal";
   const despP1 =
     dados?.lancamentos.filter(
-      (l) => l.tipo === "DESPESA" && l.periodo === "ATE_25",
+      (l) => l.tipo === "DESPESA" && l.periodo === "ATE_15",
     ) ?? [];
   const despP2 =
     dados?.lancamentos.filter(
-      (l) => l.tipo === "DESPESA" && l.periodo === "APOS_25",
+      (l) => l.tipo === "DESPESA" && l.periodo !== "ATE_15",
     ) ?? [];
   const receitas = dados?.lancamentos.filter((l) => l.tipo === "RECEITA") ?? [];
   const transferencias = dados?.transferencias ?? [];
@@ -818,12 +924,12 @@ export default function TelaResumo() {
             <View style={styles.card}>
               <View style={styles.cardHeader}>
                 <Text style={styles.cardHeaderText}>
-                  A pagar até o dia 25 (1ª Parte)
+                  A pagar na 1ª quinzena (1ª parte)
                 </Text>
               </View>
               {despP1.length === 0 ? (
                 <Text style={styles.emptyText}>
-                  Nenhum lançamento na 1ª parte.
+                  Nenhum lançamento na 1ª quinzena.
                 </Text>
               ) : (
                 despP1.map(renderLinhaLancamento)
@@ -838,7 +944,7 @@ export default function TelaResumo() {
             <View style={styles.card}>
               <View style={styles.cardHeader}>
                 <Text style={styles.cardHeaderText}>
-                  Dia 25 ao fim do mês (2ª Parte)
+                  A pagar na 2ª quinzena (2ª parte)
                 </Text>
               </View>
               {despP2.map(renderLinhaLancamento)}
@@ -1036,46 +1142,6 @@ export default function TelaResumo() {
                 ))}
               </View>
 
-              {tipo === "DESPESA" ? (
-                <>
-                  <Text style={styles.label}>Período</Text>
-                  <View style={styles.chipRow}>
-                    <Pressable
-                      style={[
-                        styles.chip,
-                        periodo === "ATE_25" && styles.chipAtivo,
-                      ]}
-                      onPress={() => setPeriodo("ATE_25")}
-                    >
-                      <Text
-                        style={[
-                          styles.chipText,
-                          periodo === "ATE_25" && styles.chipTextAtivo,
-                        ]}
-                      >
-                        Até dia 25
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      style={[
-                        styles.chip,
-                        periodo === "APOS_25" && styles.chipAtivo,
-                      ]}
-                      onPress={() => setPeriodo("APOS_25")}
-                    >
-                      <Text
-                        style={[
-                          styles.chipText,
-                          periodo === "APOS_25" && styles.chipTextAtivo,
-                        ]}
-                      >
-                        Após dia 25
-                      </Text>
-                    </Pressable>
-                  </View>
-                </>
-              ) : null}
-
               <Text style={styles.label}>Descrição</Text>
               <TextInput
                 style={styles.input}
@@ -1126,8 +1192,8 @@ export default function TelaResumo() {
               <Text style={styles.label}>Data Vencimento</Text>
               <CampoDataBr
                 value={dataVenc}
-                onChangeText={handleMudarVencNovo}
-                placeholder="dd/mm/aaaa (opcional)"
+                onChangeText={setDataVenc}
+                placeholder="dd/mm/aaaa (vazio = hoje)"
               />
 
               {status !== "PENDENTE" ? (
@@ -1232,6 +1298,248 @@ export default function TelaResumo() {
                 </Pressable>
               </View>
             </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Modal: Editar Lançamento */}
+      <Modal visible={!!itemEdicao} transparent animationType="fade">
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <ScrollView keyboardShouldPersistTaps="handled">
+              <Text style={styles.modalTitle}>Editar Lançamento</Text>
+
+              {itemEdicao?.grupo_id ? (
+                <>
+                  <Text style={styles.label}>Aplicar alteração em</Text>
+                  <View style={styles.chipRow}>
+                    <Pressable
+                      style={[
+                        styles.chip,
+                        escopoEdicao === "UNICO" && styles.chipAzulAtivo,
+                      ]}
+                      onPress={() => setEscopoEdicao("UNICO")}
+                    >
+                      <Text
+                        style={[
+                          styles.chipText,
+                          escopoEdicao === "UNICO" && styles.chipTextAtivo,
+                        ]}
+                      >
+                        Só este mês
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      style={[
+                        styles.chip,
+                        escopoEdicao === "FUTUROS" && styles.chipAzulAtivo,
+                      ]}
+                      onPress={() => setEscopoEdicao("FUTUROS")}
+                    >
+                      <Text
+                        style={[
+                          styles.chipText,
+                          escopoEdicao === "FUTUROS" && styles.chipTextAtivo,
+                        ]}
+                      >
+                        Este e futuros
+                      </Text>
+                    </Pressable>
+                  </View>
+                  {escopoEdicao === "FUTUROS" ? (
+                    <Text
+                      style={[styles.muted, { marginTop: 4, fontSize: 11 }]}
+                    >
+                      Atualiza este e os próximos meses pendentes/agendados do
+                      grupo, preservando a numeração (x/N) das parcelas.
+                    </Text>
+                  ) : null}
+                </>
+              ) : null}
+
+              <Text style={styles.label}>Tipo</Text>
+              <View style={styles.chipRow}>
+                {(["DESPESA", "RECEITA", "APLICACAO"] as const).map((t) => (
+                  <Pressable
+                    key={t}
+                    style={[styles.chip, edTipo === t && styles.chipAtivo]}
+                    onPress={() => setEdTipo(t)}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        edTipo === t && styles.chipTextAtivo,
+                      ]}
+                    >
+                      {t}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+
+              <Text style={styles.label}>Descrição</Text>
+              <TextInput
+                style={styles.input}
+                value={edDescricao}
+                onChangeText={setEdDescricao}
+                placeholder="Descrição"
+                placeholderTextColor="#9ca3af"
+              />
+
+              <Text style={styles.label}>Valor</Text>
+              <TextInput
+                style={styles.input}
+                value={edValorTxt}
+                onChangeText={(txt) =>
+                  setEdValorTxt(formatarMoedaEntrada(txt, false))
+                }
+                keyboardType="number-pad"
+                placeholder="R$ 0,00"
+                placeholderTextColor="#9ca3af"
+              />
+
+              <Text style={styles.label}>Status (deste mês)</Text>
+              <View style={styles.chipRow}>
+                {(["PENDENTE", "AGENDADO", "PAGO"] as const).map((s) => (
+                  <Pressable
+                    key={s}
+                    style={[styles.chip, edStatus === s && styles.chipAtivo]}
+                    onPress={() => setEdStatus(s)}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        edStatus === s && styles.chipTextAtivo,
+                      ]}
+                    >
+                      {s}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+
+              <Text style={styles.label}>Data Vencimento</Text>
+              <CampoDataBr
+                value={edDataVenc}
+                onChangeText={setEdDataVenc}
+                placeholder="dd/mm/aaaa (vazio = data do cadastro)"
+              />
+
+              {edStatus !== "PENDENTE" ? (
+                <>
+                  <Text style={styles.label}>Data Agendamento</Text>
+                  <CampoDataBr
+                    value={edDataAgend}
+                    onChangeText={setEdDataAgend}
+                    placeholder="dd/mm/aaaa (opcional)"
+                  />
+                </>
+              ) : null}
+
+              <Text style={styles.label}>Observação (opcional)</Text>
+              <TextInput
+                style={styles.input}
+                value={edObs}
+                onChangeText={setEdObs}
+                placeholder="Detalhes adicionais"
+                placeholderTextColor="#9ca3af"
+              />
+
+              <View style={styles.modalActions}>
+                <Pressable
+                  style={styles.btnSec}
+                  onPress={() => setItemEdicao(null)}
+                >
+                  <Text style={styles.btnSecText}>Cancelar</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.btnPrim, { backgroundColor: "#0d6efd" }]}
+                  onPress={handleSalvarEdicao}
+                >
+                  <Text style={styles.btnPrimText}>Salvar Alterações</Text>
+                </Pressable>
+              </View>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Modal: Confirmar Exclusão */}
+      <Modal visible={!!itemExclusao} transparent animationType="fade">
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>Excluir Lançamento</Text>
+            <Text style={styles.muted}>
+              Tem certeza que deseja excluir este lançamento?
+            </Text>
+            <Text style={[styles.bold, { marginTop: 6 }]}>
+              {itemExclusao?.descricao}
+            </Text>
+            <Text style={[styles.bold, styles.neg, { marginBottom: 10 }]}>
+              {itemExclusao ? brl(itemExclusao.valor) : ""}
+            </Text>
+
+            {itemExclusao?.grupo_id ? (
+              <>
+                <Text style={styles.label}>Escopo da exclusão</Text>
+                <View style={styles.chipRow}>
+                  <Pressable
+                    style={[
+                      styles.chip,
+                      escopoExclusao === "UNICO" && styles.chipVermelhoAtivo,
+                    ]}
+                    onPress={() => setEscopoExclusao("UNICO")}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        escopoExclusao === "UNICO" && styles.chipTextAtivo,
+                      ]}
+                    >
+                      Só este mês
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={[
+                      styles.chip,
+                      escopoExclusao === "FUTUROS" && styles.chipVermelhoAtivo,
+                    ]}
+                    onPress={() => setEscopoExclusao("FUTUROS")}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        escopoExclusao === "FUTUROS" && styles.chipTextAtivo,
+                      ]}
+                    >
+                      Este e futuros
+                    </Text>
+                  </Pressable>
+                </View>
+                {escopoExclusao === "FUTUROS" ? (
+                  <Text style={[styles.muted, { marginTop: 6, fontSize: 11 }]}>
+                    Exclui este lançamento e todos os próximos pendentes ou
+                    agendados desta série (ideal para quitação antecipada ou
+                    encerramento de recorrência).
+                  </Text>
+                ) : null}
+              </>
+            ) : null}
+
+            <View style={styles.modalActions}>
+              <Pressable
+                style={styles.btnSec}
+                onPress={() => setItemExclusao(null)}
+              >
+                <Text style={styles.btnSecText}>Cancelar</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.btnPrim, { backgroundColor: "#dc3545" }]}
+                onPress={handleConfirmarExclusao}
+              >
+                <Text style={styles.btnPrimText}>Confirmar Exclusão</Text>
+              </Pressable>
+            </View>
           </View>
         </View>
       </Modal>
@@ -1374,7 +1682,11 @@ export default function TelaResumo() {
             ) : null}
 
             <Text style={styles.label}>Data Vencimento</Text>
-            <CampoDataBr value={stVenc} onChangeText={setStVenc} />
+            <CampoDataBr
+              value={stVenc}
+              onChangeText={setStVenc}
+              placeholder="dd/mm/aaaa (vazio = data do cadastro)"
+            />
 
             <View style={styles.modalActions}>
               <Pressable
@@ -1687,16 +1999,40 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     marginTop: 2,
   },
-  rowRight: { alignItems: "flex-end" },
+  rowRight: { alignItems: "flex-end", maxWidth: "56%" },
   itemValor: {
     fontSize: 13,
     fontWeight: "700",
     color: "#111827",
     marginBottom: 4,
   },
-  acoesRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  acoesRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
+    alignItems: "center",
+    gap: 5,
+  },
   badge: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: 4 },
   badgeText: { fontSize: 10, fontWeight: "700" },
+  btnEditar: {
+    borderWidth: 1,
+    borderColor: "#0d6efd",
+    borderRadius: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    backgroundColor: "#fff",
+  },
+  btnEditarText: { fontSize: 10, color: "#0d6efd", fontWeight: "700" },
+  btnExcluir: {
+    borderWidth: 1,
+    borderColor: "#dc3545",
+    borderRadius: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    backgroundColor: "#fff",
+  },
+  btnExcluirText: { fontSize: 10, color: "#dc3545", fontWeight: "700" },
   btnEstorno: {
     borderWidth: 1,
     borderColor: "#d97706",
@@ -1790,6 +2126,7 @@ const styles = StyleSheet.create({
   },
   chipAtivo: { backgroundColor: "#198754", borderColor: "#198754" },
   chipAzulAtivo: { backgroundColor: "#0d6efd", borderColor: "#0d6efd" },
+  chipVermelhoAtivo: { backgroundColor: "#dc3545", borderColor: "#dc3545" },
   chipText: { fontSize: 12, color: "#374151", fontWeight: "600" },
   chipTextAtivo: { color: "#fff" },
   modalActions: {

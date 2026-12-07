@@ -11,12 +11,15 @@ import {
   Lancamento,
   lerBanco,
   ParcelaCartao,
+  PeriodoDespesa,
   salvarBanco,
   setConfig,
 } from "../database/db";
 import {
   AvisoDataNaoUtil,
+  competenciaHoje,
   deslocarCompetencia,
+  hojeIso,
   mesEstaFechado,
   verificarDataNaoUtil,
 } from "./calendarioHelper";
@@ -112,6 +115,24 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+function dataCadastroFallback(
+  dataLancamento: string | null | undefined,
+): string {
+  if (dataLancamento && dataLancamento.length >= 10) {
+    const parte = dataLancamento.slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(parte)) return parte;
+  }
+  return hojeIso();
+}
+
+export function periodoPorData(
+  dataIso: string | null | undefined,
+): PeriodoDespesa {
+  const ref = dataIso && dataIso.length >= 10 ? dataIso : hojeIso();
+  const dia = Number(ref.slice(8, 10));
+  return !Number.isNaN(dia) && dia <= 15 ? "ATE_15" : "APOS_15";
+}
+
 function normalizarDescEstorno(desc: string): string {
   return String(desc || "")
     .trim()
@@ -120,10 +141,34 @@ function normalizarDescEstorno(desc: string): string {
     .toLowerCase();
 }
 
+function separarBaseESufixoParcela(desc: string): {
+  base: string;
+  sufixo: string;
+} {
+  const limpo = desc.trim();
+  const match = limpo.match(/^(.*?)\s*(\(\d+\/\d+\))$/);
+  if (match && match[1].trim()) {
+    return { base: match[1].trim(), sufixo: match[2] };
+  }
+  return { base: limpo, sufixo: "" };
+}
+
+function ajustarDiaNaCompetencia(
+  competencia: string,
+  dia: number,
+): string | null {
+  if (!Number.isFinite(dia) || dia < 1) return null;
+  const [ano, mes] = competencia.split("-").map(Number);
+  if (!ano || !mes) return null;
+  const ultimoDia = new Date(ano, mes, 0).getDate();
+  return `${competencia}-${String(Math.min(dia, ultimoDia)).padStart(2, "0")}`;
+}
+
 export function identificarLancamentosEstornados(
   lancamentos: Lancamento[],
 ): Set<string> {
-  const ordenados = [...lancamentos].sort((a, b) =>
+  const ativos = lancamentos.filter((l) => !l.excluido_em);
+  const ordenados = [...ativos].sort((a, b) =>
     (a.data_lancamento || "").localeCompare(b.data_lancamento || ""),
   );
 
@@ -156,6 +201,21 @@ export function identificarLancamentosEstornados(
   }
 
   return estornados;
+}
+
+export function podeEditarOuExcluirLancamento(
+  l: Lancamento,
+  estornadosSet?: Set<string>,
+): boolean {
+  if (l.excluido_em) return false;
+  if (l.valor <= 0) return false;
+  if (l.eh_transferencia === 1) return false;
+  if (l.cartao_sync_uuid) return false;
+  if (l.status === "PAGO") return false;
+  if (estornadosSet && estornadosSet.has(l.sync_uuid)) return false;
+  if (l.competencia < competenciaHoje()) return false;
+  if (mesEstaFechado(l.competencia)) return false;
+  return true;
 }
 
 export function identificarParcelasEstornadas(
@@ -287,6 +347,7 @@ function calcularSaldoAnteriorConta(
   const saldoLanc = banco.lancamentos
     .filter(
       (l) =>
+        !l.excluido_em &&
         pertenceAConta(l.conta_sync_uuid, conta.sync_uuid, incluirSemConta) &&
         l.competencia < competencia &&
         l.status === "PAGO",
@@ -314,6 +375,7 @@ function calcularSaldoAcumuladoConta(
   const saldoLanc = banco.lancamentos
     .filter(
       (l) =>
+        !l.excluido_em &&
         pertenceAConta(l.conta_sync_uuid, conta.sync_uuid, incluirSemConta) &&
         l.competencia <= competencia &&
         l.status === "PAGO",
@@ -405,6 +467,7 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
 
   const todosLancMes = banco.lancamentos
     .filter((l) => {
+      if (l.excluido_em) return false;
       if (l.competencia !== competencia) return false;
       if (!contaPadrao) return true;
       return pertenceAConta(
@@ -455,7 +518,10 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
     );
   } else {
     const saldoAntLanc = banco.lancamentos
-      .filter((l) => l.competencia < competencia && l.status === "PAGO")
+      .filter(
+        (l) =>
+          !l.excluido_em && l.competencia < competencia && l.status === "PAGO",
+      )
       .reduce((acc, l) => acc + (l.tipo === "RECEITA" ? l.valor : -l.valor), 0);
     const saldoAntDiar = banco.despesas_diarias
       .filter((d) => d.competencia < competencia && !d.excluido_em)
@@ -488,7 +554,7 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
 
   for (const l of lancamentos) {
     if (l.tipo === "DESPESA") {
-      if (l.periodo === "ATE_25") despesa_p1 += l.valor;
+      if (l.periodo === "ATE_15") despesa_p1 += l.valor;
       else despesa_p2 += l.valor;
 
       if (l.status === "PAGO") {
@@ -689,6 +755,7 @@ export async function getExtratoConta(
   const movimentos = banco.lancamentos
     .filter(
       (l) =>
+        !l.excluido_em &&
         l.competencia === competencia &&
         pertenceAConta(l.conta_sync_uuid, conta.sync_uuid, ehPadraoGlobal),
     )
@@ -746,7 +813,7 @@ export async function getExtratoConta(
 export async function salvarLancamento(params: {
   competencia: string;
   tipo: "DESPESA" | "RECEITA" | "APLICACAO";
-  periodo: "ATE_25" | "APOS_25" | null;
+  periodo?: PeriodoDespesa | null;
   descricao: string;
   valor: number;
   status: "PENDENTE" | "AGENDADO" | "PAGO";
@@ -792,9 +859,8 @@ export async function salvarLancamento(params: {
   }
 
   const grupoId = totalRepeticoes > 1 ? gerarUuid().replace(/-/g, "") : null;
-  const diaVenc = params.data_vencimento
-    ? Number(params.data_vencimento.split("-")[2])
-    : null;
+  const dataVencBase = (params.data_vencimento ?? "").trim() || hojeIso();
+  const diaVenc = Number(dataVencBase.split("-")[2]);
   const agora = agoraIso();
   const banco = await lerBanco();
 
@@ -816,19 +882,19 @@ export async function salvarLancamento(params: {
       i === 0 && statusFinal !== "PENDENTE" ? params.data_agendamento : null;
     const valorLinha = i === totalRepeticoes - 1 ? valorUltima : valorBase;
 
-    let vencFinal: string | null = null;
-    if (diaVenc !== null && !Number.isNaN(diaVenc)) {
-      const [ano, mes] = compParc.split("-").map(Number);
-      const ultimoDia = new Date(ano, mes, 0).getDate();
-      vencFinal = `${compParc}-${String(Math.min(diaVenc, ultimoDia)).padStart(2, "0")}`;
-    }
+    const vencFinal =
+      i === 0
+        ? dataVencBase
+        : (ajustarDiaNaCompetencia(compParc, diaVenc) ?? dataVencBase);
+    const periodoFinal: PeriodoDespesa | null =
+      params.tipo === "DESPESA" ? periodoPorData(vencFinal) : null;
 
     banco.lancamentos.push({
       sync_uuid: gerarUuid(),
       grupo_id: grupoId,
       competencia: compParc,
       tipo: params.tipo,
-      periodo: params.tipo === "DESPESA" ? (params.periodo ?? "ATE_25") : null,
+      periodo: periodoFinal,
       descricao: descFinal,
       valor: round2(valorLinha),
       status: statusFinal,
@@ -841,12 +907,163 @@ export async function salvarLancamento(params: {
       eh_transferencia: 0,
       transferencia_uuid: null,
       observacao: obsLimpa,
+      excluido_em: null,
       atualizado_em: agora,
       pendente_sync: 1,
     });
   }
 
   await salvarBanco(banco);
+}
+
+export async function editarLancamento(params: {
+  sync_uuid: string;
+  escopo: "UNICO" | "FUTUROS";
+  tipo: "DESPESA" | "RECEITA" | "APLICACAO";
+  periodo?: PeriodoDespesa | null;
+  descricao: string;
+  valor: number;
+  status: "PENDENTE" | "AGENDADO" | "PAGO";
+  data_agendamento: string | null;
+  data_vencimento: string | null;
+  observacao?: string | null;
+}): Promise<number> {
+  const descricao = params.descricao.trim();
+  const valor = round2(params.valor);
+  if (!descricao || valor <= 0) {
+    throw new Error("Informe descrição e valor válidos.");
+  }
+
+  const banco = await lerBanco();
+  const orig = banco.lancamentos.find(
+    (l) => l.sync_uuid === params.sync_uuid && !l.excluido_em,
+  );
+  if (!orig) {
+    throw new Error("Lançamento não encontrado.");
+  }
+
+  const estornadosMes = identificarLancamentosEstornados(
+    banco.lancamentos.filter(
+      (l) => !l.excluido_em && l.competencia === orig.competencia,
+    ),
+  );
+  if (!podeEditarOuExcluirLancamento(orig, estornadosMes)) {
+    throw new Error(
+      "Este lançamento não pode ser editado (apenas pendentes/agendados do mês atual ou futuro que não sejam de cartão ou transferência).",
+    );
+  }
+
+  const alvos =
+    params.escopo === "FUTUROS" && orig.grupo_id
+      ? banco.lancamentos.filter((l) => {
+          if (l.excluido_em) return false;
+          if (l.grupo_id !== orig.grupo_id) return false;
+          if (l.competencia < orig.competencia) return false;
+          const estComp = identificarLancamentosEstornados(
+            banco.lancamentos.filter(
+              (x) => !x.excluido_em && x.competencia === l.competencia,
+            ),
+          );
+          return podeEditarOuExcluirLancamento(l, estComp);
+        })
+      : [orig];
+
+  const agora = agoraIso();
+  const obsLimpa =
+    params.observacao !== undefined
+      ? (params.observacao ?? "").trim() || null
+      : orig.observacao;
+  const { base: novaBase } = separarBaseESufixoParcela(descricao);
+  const vencBase =
+    (params.data_vencimento ?? "").trim() ||
+    dataCadastroFallback(orig.data_lancamento);
+  const diaVenc = Number(vencBase.split("-")[2]);
+
+  let alterados = 0;
+  for (const item of alvos) {
+    const ehOrigem = item.sync_uuid === orig.sync_uuid;
+    item.tipo = params.tipo;
+    item.valor = valor;
+    item.observacao = obsLimpa;
+
+    if (params.escopo === "FUTUROS" && orig.grupo_id) {
+      const { sufixo } = separarBaseESufixoParcela(item.descricao);
+      item.descricao = sufixo ? `${novaBase} ${sufixo}` : novaBase;
+    } else {
+      item.descricao = descricao;
+    }
+
+    const vencItem = ehOrigem
+      ? vencBase
+      : (ajustarDiaNaCompetencia(item.competencia, diaVenc) ?? vencBase);
+
+    item.data_vencimento = vencItem;
+    item.periodo = params.tipo === "DESPESA" ? periodoPorData(vencItem) : null;
+
+    if (ehOrigem) {
+      item.status = params.status;
+      item.data_agendamento =
+        params.status === "PENDENTE" ? null : params.data_agendamento || null;
+    }
+
+    item.atualizado_em = agora;
+    item.pendente_sync = 1;
+    alterados++;
+  }
+
+  await salvarBanco(banco);
+  return alterados;
+}
+
+export async function excluirLancamento(
+  syncUuid: string,
+  escopo: "UNICO" | "FUTUROS",
+): Promise<number> {
+  const banco = await lerBanco();
+  const orig = banco.lancamentos.find(
+    (l) => l.sync_uuid === syncUuid && !l.excluido_em,
+  );
+  if (!orig) {
+    throw new Error("Lançamento não encontrado.");
+  }
+
+  const estornadosMes = identificarLancamentosEstornados(
+    banco.lancamentos.filter(
+      (l) => !l.excluido_em && l.competencia === orig.competencia,
+    ),
+  );
+  if (!podeEditarOuExcluirLancamento(orig, estornadosMes)) {
+    throw new Error(
+      "Este lançamento não pode ser excluído (apenas pendentes/agendados do mês atual ou futuro que não sejam de cartão ou transferência).",
+    );
+  }
+
+  const alvos =
+    escopo === "FUTUROS" && orig.grupo_id
+      ? banco.lancamentos.filter((l) => {
+          if (l.excluido_em) return false;
+          if (l.grupo_id !== orig.grupo_id) return false;
+          if (l.competencia < orig.competencia) return false;
+          const estComp = identificarLancamentosEstornados(
+            banco.lancamentos.filter(
+              (x) => !x.excluido_em && x.competencia === l.competencia,
+            ),
+          );
+          return podeEditarOuExcluirLancamento(l, estComp);
+        })
+      : [orig];
+
+  const agora = agoraIso();
+  let excluidos = 0;
+  for (const item of alvos) {
+    item.excluido_em = agora;
+    item.atualizado_em = agora;
+    item.pendente_sync = 1;
+    excluidos++;
+  }
+
+  await salvarBanco(banco);
+  return excluidos;
 }
 
 export async function transferirEntreBancos(params: {
@@ -888,8 +1105,7 @@ export async function transferirEntreBancos(params: {
 
   const transfUuid = gerarUuid();
   const agora = agoraIso();
-  const dia = Number(params.data_transferencia.split("-")[2]) || 1;
-  const periodo: "ATE_25" | "APOS_25" = dia <= 25 ? "ATE_25" : "APOS_25";
+  const periodo = periodoPorData(params.data_transferencia);
   const obs = (params.observacao ?? "").trim() || null;
 
   // 1) Saída na origem
@@ -911,6 +1127,7 @@ export async function transferirEntreBancos(params: {
     eh_transferencia: 1,
     transferencia_uuid: transfUuid,
     observacao: obs,
+    excluido_em: null,
     atualizado_em: agora,
     pendente_sync: 1,
   });
@@ -934,6 +1151,7 @@ export async function transferirEntreBancos(params: {
     eh_transferencia: 1,
     transferencia_uuid: transfUuid,
     observacao: obs,
+    excluido_em: null,
     atualizado_em: agora,
     pendente_sync: 1,
   });
@@ -949,7 +1167,9 @@ export async function alterarStatusLancamento(params: {
   data_vencimento: string | null;
 }): Promise<void> {
   const banco = await lerBanco();
-  const item = banco.lancamentos.find((l) => l.sync_uuid === params.sync_uuid);
+  const item = banco.lancamentos.find(
+    (l) => l.sync_uuid === params.sync_uuid && !l.excluido_em,
+  );
   if (!item) return;
   if (item.eh_transferencia === 1) {
     throw new Error("Transferências entre bancos permanecem sempre como PAGO.");
@@ -958,10 +1178,17 @@ export async function alterarStatusLancamento(params: {
     throw new Error("Mês fechado para alterações.");
   }
 
+  const vencFinal =
+    (params.data_vencimento ?? "").trim() ||
+    dataCadastroFallback(item.data_lancamento);
+
   item.status = params.status;
   item.data_agendamento =
     params.status === "PENDENTE" ? null : params.data_agendamento || null;
-  item.data_vencimento = params.data_vencimento || null;
+  item.data_vencimento = vencFinal;
+  if (item.tipo === "DESPESA") {
+    item.periodo = periodoPorData(vencFinal);
+  }
   item.atualizado_em = agoraIso();
   item.pendente_sync = 1;
 
@@ -973,7 +1200,9 @@ export async function estornarLancamento(
   escopo: "UNICO" | "FUTUROS",
 ): Promise<void> {
   const banco = await lerBanco();
-  const orig = banco.lancamentos.find((l) => l.sync_uuid === syncUuid);
+  const orig = banco.lancamentos.find(
+    (l) => l.sync_uuid === syncUuid && !l.excluido_em,
+  );
   if (!orig || orig.valor <= 0 || mesEstaFechado(orig.competencia)) return;
 
   const agora = agoraIso();
@@ -982,14 +1211,16 @@ export async function estornarLancamento(
   if (orig.eh_transferencia === 1 && orig.transferencia_uuid) {
     const transfUuid = orig.transferencia_uuid;
     const jaEstornada = banco.lancamentos.some(
-      (l) => l.transferencia_uuid === transfUuid && l.valor < 0,
+      (l) =>
+        !l.excluido_em && l.transferencia_uuid === transfUuid && l.valor < 0,
     );
     if (jaEstornada) {
       throw new Error("Esta transferência já foi estornada anteriormente.");
     }
 
     const par = banco.lancamentos.filter(
-      (l) => l.transferencia_uuid === transfUuid && l.valor > 0,
+      (l) =>
+        !l.excluido_em && l.transferencia_uuid === transfUuid && l.valor > 0,
     );
 
     for (const item of par) {
@@ -1014,6 +1245,7 @@ export async function estornarLancamento(
         eh_transferencia: 1,
         transferencia_uuid: transfUuid,
         observacao: item.observacao,
+        excluido_em: null,
         atualizado_em: agora,
         pendente_sync: 1,
       });
@@ -1028,6 +1260,7 @@ export async function estornarLancamento(
     escopo === "FUTUROS" && orig.grupo_id
       ? banco.lancamentos.filter(
           (l) =>
+            !l.excluido_em &&
             l.grupo_id === orig.grupo_id &&
             l.competencia >= orig.competencia &&
             l.valor > 0,
@@ -1054,6 +1287,7 @@ export async function estornarLancamento(
       eh_transferencia: 0,
       transferencia_uuid: null,
       observacao: item.observacao,
+      excluido_em: null,
       atualizado_em: agora,
       pendente_sync: 1,
     });

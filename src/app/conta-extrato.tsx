@@ -29,12 +29,15 @@ import {
 import {
   alterarStatusLancamento,
   ContaComSaldo,
+  editarLancamento,
   estornarLancamento,
+  excluirLancamento,
   ExtratoConta,
   getExtratoConta,
   getOcultarEstornados,
   getResumoBancos,
   identificarLancamentosEstornados,
+  podeEditarOuExcluirLancamento,
   salvarLancamento,
   setOcultarEstornados,
   transferirEntreBancos,
@@ -43,6 +46,7 @@ import {
   brParaIso,
   formatarMoedaEntrada,
   isoParaBr,
+  numeroParaMoedaInput,
   parseMoedaInput,
 } from "../utils/mascaras";
 import { webTooltip } from "../utils/tooltip";
@@ -78,6 +82,28 @@ export default function TelaExtratoConta() {
   const [valorTxt, setValorTxt] = useState("");
   const [dataTxt, setDataTxt] = useState(isoParaBr(hojeIso()));
   const [obsTxt, setObsTxt] = useState("");
+
+  // Modal Editar Lançamento
+  const [itemEdicao, setItemEdicao] = useState<Lancamento | null>(null);
+  const [edTipo, setEdTipo] = useState<"RECEITA" | "DESPESA" | "APLICACAO">(
+    "DESPESA",
+  );
+  const [edStatus, setEdStatus] = useState<"PAGO" | "AGENDADO" | "PENDENTE">(
+    "PENDENTE",
+  );
+  const [edDescricao, setEdDescricao] = useState("");
+  const [edValorTxt, setEdValorTxt] = useState("");
+  const [edDataTxt, setEdDataTxt] = useState("");
+  const [edObsTxt, setEdObsTxt] = useState("");
+  const [escopoEdicao, setEscopoEdicao] = useState<"UNICO" | "FUTUROS">(
+    "UNICO",
+  );
+
+  // Modal Excluir Lançamento
+  const [itemExclusao, setItemExclusao] = useState<Lancamento | null>(null);
+  const [escopoExclusao, setEscopoExclusao] = useState<"UNICO" | "FUTUROS">(
+    "UNICO",
+  );
 
   // Modal Transferência
   const [modalTransf, setModalTransf] = useState(false);
@@ -139,11 +165,9 @@ export default function TelaExtratoConta() {
         avisar("Data inválida", "Informe a data no formato dd/mm/aaaa.");
         return;
       }
-      const dia = dataIso ? Number(dataIso.split("-")[2]) : 1;
       await salvarLancamento({
         competencia: comp,
         tipo,
-        periodo: tipo === "DESPESA" ? (dia <= 25 ? "ATE_25" : "APOS_25") : null,
         descricao,
         valor,
         status,
@@ -158,6 +182,69 @@ export default function TelaExtratoConta() {
       await carregar();
     } catch (e: any) {
       avisar("Erro", e?.message || "Não foi possível salvar.");
+    }
+  }
+
+  function abrirEdicao(item: Lancamento) {
+    setItemEdicao(item);
+    setEdTipo(item.tipo);
+    setEdStatus(item.status);
+    setEdDescricao(item.descricao);
+    setEdValorTxt(numeroParaMoedaInput(item.valor, false));
+    setEdDataTxt(isoParaBr(item.data_vencimento));
+    setEdObsTxt(item.observacao ?? "");
+    setEscopoEdicao("UNICO");
+  }
+
+  async function handleSalvarEdicao() {
+    if (!itemEdicao) return;
+    try {
+      const valor = parseMoedaInput(edValorTxt, false);
+      const dataIso = edDataTxt.trim() ? brParaIso(edDataTxt) : null;
+      if (edDataTxt.trim() && !dataIso) {
+        avisar("Data inválida", "Informe a data no formato dd/mm/aaaa.");
+        return;
+      }
+      const qtd = await editarLancamento({
+        sync_uuid: itemEdicao.sync_uuid,
+        escopo: escopoEdicao,
+        tipo: edTipo,
+        descricao: edDescricao,
+        valor,
+        status: edStatus,
+        data_agendamento: itemEdicao.data_agendamento,
+        data_vencimento: dataIso,
+        observacao: edObsTxt,
+      });
+      setItemEdicao(null);
+      await carregar();
+      if (qtd > 1) {
+        avisar("Atualizado", `${qtd} lançamentos atualizados com sucesso.`);
+      }
+    } catch (e: any) {
+      avisar("Erro", e?.message || "Não foi possível atualizar.");
+    }
+  }
+
+  function abrirExclusao(item: Lancamento) {
+    setItemExclusao(item);
+    setEscopoExclusao("UNICO");
+  }
+
+  async function handleConfirmarExclusao() {
+    if (!itemExclusao) return;
+    try {
+      const qtd = await excluirLancamento(
+        itemExclusao.sync_uuid,
+        escopoExclusao,
+      );
+      setItemExclusao(null);
+      await carregar();
+      if (qtd > 1) {
+        avisar("Excluído", `${qtd} lançamentos excluídos com sucesso.`);
+      }
+    } catch (e: any) {
+      avisar("Erro", e?.message || "Não foi possível excluir.");
     }
   }
 
@@ -430,6 +517,10 @@ export default function TelaExtratoConta() {
                     transfEstornadas.has(m.transferencia_uuid)) ||
                     (!ehTransf && comunsEstornados.has(m.sync_uuid)));
                 const envolvidoEstorno = ehEstorno || jaEstornada;
+                const podeEditarExcluir =
+                  !fechado &&
+                  !ehTransf &&
+                  podeEditarOuExcluirLancamento(m, comunsEstornados);
                 const valSigned = m.tipo === "RECEITA" ? m.valor : -m.valor;
                 const cor = COR_BADGE[m.status] ?? COR_BADGE.PENDENTE;
                 const dataRef =
@@ -508,7 +599,29 @@ export default function TelaExtratoConta() {
                             {m.status}
                           </Text>
                         </Pressable>
-                        {!fechado && !envolvidoEstorno ? (
+
+                        {podeEditarExcluir ? (
+                          <>
+                            <Pressable
+                              style={styles.btnEditar}
+                              onPress={() => abrirEdicao(m)}
+                              accessibilityLabel="Editar lançamento"
+                              {...webTooltip("Editar lançamento")}
+                            >
+                              <Text style={styles.btnEditarText}>✎ Editar</Text>
+                            </Pressable>
+                            <Pressable
+                              style={styles.btnExcluir}
+                              onPress={() => abrirExclusao(m)}
+                              accessibilityLabel="Excluir lançamento"
+                              {...webTooltip("Excluir lançamento")}
+                            >
+                              <Text style={styles.btnExcluirText}>
+                                ✕ Excluir
+                              </Text>
+                            </Pressable>
+                          </>
+                        ) : !fechado && !envolvidoEstorno ? (
                           <Pressable
                             style={styles.btnEstorno}
                             onPress={() => setItemEstorno(m)}
@@ -611,7 +724,11 @@ export default function TelaExtratoConta() {
               />
 
               <Text style={styles.label}>Data</Text>
-              <CampoDataBr value={dataTxt} onChangeText={setDataTxt} />
+              <CampoDataBr
+                value={dataTxt}
+                onChangeText={setDataTxt}
+                placeholder="dd/mm/aaaa (vazio = hoje)"
+              />
 
               <Text style={styles.label}>Observação (opcional)</Text>
               <TextInput
@@ -634,6 +751,225 @@ export default function TelaExtratoConta() {
                 </Pressable>
               </View>
             </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Modal Editar Lançamento */}
+      <Modal visible={!!itemEdicao} transparent animationType="fade">
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <ScrollView keyboardShouldPersistTaps="handled">
+              <Text style={styles.modalTitle}>
+                Editar Lançamento — {extrato?.conta.nome}
+              </Text>
+
+              {itemEdicao?.grupo_id ? (
+                <>
+                  <Text style={styles.label}>Aplicar alteração em</Text>
+                  <View style={styles.chipRow}>
+                    <Pressable
+                      style={[
+                        styles.chip,
+                        escopoEdicao === "UNICO" && styles.chipAzulAtivo,
+                      ]}
+                      onPress={() => setEscopoEdicao("UNICO")}
+                    >
+                      <Text
+                        style={[
+                          styles.chipText,
+                          escopoEdicao === "UNICO" && styles.chipTextAtivo,
+                        ]}
+                      >
+                        Só este mês
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      style={[
+                        styles.chip,
+                        escopoEdicao === "FUTUROS" && styles.chipAzulAtivo,
+                      ]}
+                      onPress={() => setEscopoEdicao("FUTUROS")}
+                    >
+                      <Text
+                        style={[
+                          styles.chipText,
+                          escopoEdicao === "FUTUROS" && styles.chipTextAtivo,
+                        ]}
+                      >
+                        Este e futuros
+                      </Text>
+                    </Pressable>
+                  </View>
+                </>
+              ) : null}
+
+              <Text style={styles.label}>Tipo</Text>
+              <View style={styles.chipRow}>
+                {(
+                  [
+                    { k: "RECEITA", l: "Entrada" },
+                    { k: "DESPESA", l: "Saída" },
+                    { k: "APLICACAO", l: "Aplicação" },
+                  ] as const
+                ).map((op) => (
+                  <Pressable
+                    key={op.k}
+                    style={[styles.chip, edTipo === op.k && styles.chipAtivo]}
+                    onPress={() => setEdTipo(op.k)}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        edTipo === op.k && styles.chipTextAtivo,
+                      ]}
+                    >
+                      {op.l}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+
+              <Text style={styles.label}>Status (deste mês)</Text>
+              <View style={styles.chipRow}>
+                {(["PAGO", "AGENDADO", "PENDENTE"] as const).map((s) => (
+                  <Pressable
+                    key={s}
+                    style={[styles.chip, edStatus === s && styles.chipAtivo]}
+                    onPress={() => setEdStatus(s)}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        edStatus === s && styles.chipTextAtivo,
+                      ]}
+                    >
+                      {s}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+
+              <Text style={styles.label}>Descrição</Text>
+              <TextInput
+                style={styles.input}
+                value={edDescricao}
+                onChangeText={setEdDescricao}
+                placeholder="Descrição"
+                placeholderTextColor="#9ca3af"
+              />
+
+              <Text style={styles.label}>Valor</Text>
+              <TextInput
+                style={styles.input}
+                value={edValorTxt}
+                onChangeText={(txt) =>
+                  setEdValorTxt(formatarMoedaEntrada(txt, false))
+                }
+                keyboardType="number-pad"
+                placeholder="R$ 0,00"
+                placeholderTextColor="#9ca3af"
+              />
+
+              <Text style={styles.label}>Data</Text>
+              <CampoDataBr
+                value={edDataTxt}
+                onChangeText={setEdDataTxt}
+                placeholder="dd/mm/aaaa (vazio = data do cadastro)"
+              />
+
+              <Text style={styles.label}>Observação (opcional)</Text>
+              <TextInput
+                style={styles.input}
+                value={edObsTxt}
+                onChangeText={setEdObsTxt}
+                placeholder="Detalhes adicionais"
+                placeholderTextColor="#9ca3af"
+              />
+
+              <View style={styles.modalActions}>
+                <Pressable
+                  style={styles.btnSec}
+                  onPress={() => setItemEdicao(null)}
+                >
+                  <Text style={styles.btnSecText}>Cancelar</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.btnPrim, { backgroundColor: "#0d6efd" }]}
+                  onPress={handleSalvarEdicao}
+                >
+                  <Text style={styles.btnPrimText}>Salvar Alterações</Text>
+                </Pressable>
+              </View>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Modal Excluir Lançamento */}
+      <Modal visible={!!itemExclusao} transparent animationType="fade">
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>Excluir Lançamento</Text>
+            <Text style={styles.bold}>{itemExclusao?.descricao}</Text>
+            <Text style={[styles.bold, styles.neg, { marginVertical: 6 }]}>
+              {itemExclusao ? brl(itemExclusao.valor) : ""}
+            </Text>
+
+            {itemExclusao?.grupo_id ? (
+              <>
+                <Text style={styles.label}>Escopo da exclusão</Text>
+                <View style={styles.chipRow}>
+                  <Pressable
+                    style={[
+                      styles.chip,
+                      escopoExclusao === "UNICO" && styles.chipVermelhoAtivo,
+                    ]}
+                    onPress={() => setEscopoExclusao("UNICO")}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        escopoExclusao === "UNICO" && styles.chipTextAtivo,
+                      ]}
+                    >
+                      Só este mês
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={[
+                      styles.chip,
+                      escopoExclusao === "FUTUROS" && styles.chipVermelhoAtivo,
+                    ]}
+                    onPress={() => setEscopoExclusao("FUTUROS")}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        escopoExclusao === "FUTUROS" && styles.chipTextAtivo,
+                      ]}
+                    >
+                      Este e futuros
+                    </Text>
+                  </Pressable>
+                </View>
+              </>
+            ) : null}
+
+            <View style={styles.modalActions}>
+              <Pressable
+                style={styles.btnSec}
+                onPress={() => setItemExclusao(null)}
+              >
+                <Text style={styles.btnSecText}>Cancelar</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.btnPrim, { backgroundColor: "#dc3545" }]}
+                onPress={handleConfirmarExclusao}
+              >
+                <Text style={styles.btnPrimText}>Confirmar Exclusão</Text>
+              </Pressable>
+            </View>
           </View>
         </View>
       </Modal>
@@ -925,11 +1261,35 @@ const styles = StyleSheet.create({
   },
   metaText: { fontSize: 11, color: "#6b7280", marginTop: 2 },
   metaEstorno: { color: "#9b4b52" },
-  rowRight: { alignItems: "flex-end" },
+  rowRight: { alignItems: "flex-end", maxWidth: "56%" },
   itemValor: { fontSize: 13, fontWeight: "700", marginBottom: 4 },
-  acoesRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  acoesRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
+    alignItems: "center",
+    gap: 5,
+  },
   badge: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: 4 },
   badgeText: { fontSize: 10, fontWeight: "700" },
+  btnEditar: {
+    borderWidth: 1,
+    borderColor: "#0d6efd",
+    borderRadius: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    backgroundColor: "#fff",
+  },
+  btnEditarText: { fontSize: 10, color: "#0d6efd", fontWeight: "700" },
+  btnExcluir: {
+    borderWidth: 1,
+    borderColor: "#dc3545",
+    borderRadius: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    backgroundColor: "#fff",
+  },
+  btnExcluirText: { fontSize: 10, color: "#dc3545", fontWeight: "700" },
   btnEstorno: {
     borderWidth: 1,
     borderColor: "#d97706",
@@ -1007,6 +1367,7 @@ const styles = StyleSheet.create({
   },
   chipAtivo: { backgroundColor: "#198754", borderColor: "#198754" },
   chipAzulAtivo: { backgroundColor: "#0d6efd", borderColor: "#0d6efd" },
+  chipVermelhoAtivo: { backgroundColor: "#dc3545", borderColor: "#dc3545" },
   chipText: { fontSize: 12, color: "#374151", fontWeight: "600" },
   chipTextAtivo: { color: "#fff" },
   modalActions: {

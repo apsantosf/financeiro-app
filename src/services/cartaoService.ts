@@ -6,6 +6,7 @@ import {
   CartaoCredito,
   gerarUuid,
   lerBanco,
+  PeriodoDespesa,
   salvarBanco,
 } from "../database/db";
 import { deslocarCompetencia } from "./calendarioHelper";
@@ -60,6 +61,7 @@ export function calcularUsoLimiteCartoesNoBanco(
   const faturasPagas = new Set<string>();
   for (const l of banco.lancamentos) {
     if (
+      !l.excluido_em &&
       l.cartao_sync_uuid &&
       l.competencia >= competenciaBase &&
       l.tipo === "DESPESA" &&
@@ -124,6 +126,7 @@ export function sincronizarFaturaNoBanco(
 
   const idxExistente = banco.lancamentos.findIndex(
     (l) =>
+      !l.excluido_em &&
       l.cartao_sync_uuid === cartaoSyncUuid &&
       l.competencia === competencia &&
       l.tipo === "DESPESA" &&
@@ -135,9 +138,16 @@ export function sincronizarFaturaNoBanco(
     return;
   }
 
+  const agora = agoraIso();
+
   if (totalFatura <= 0) {
     if (idxExistente >= 0) {
-      banco.lancamentos.splice(idxExistente, 1);
+      banco.lancamentos[idxExistente] = {
+        ...banco.lancamentos[idxExistente],
+        excluido_em: agora,
+        atualizado_em: agora,
+        pendente_sync: 1,
+      };
     }
     return;
   }
@@ -147,9 +157,9 @@ export function sincronizarFaturaNoBanco(
   const ultimoDia = new Date(ano, mes, 0).getDate();
   const diaVenc = Math.min(cartao.dia_vencimento, ultimoDia);
   const dataVenc = `${competencia}-${String(diaVenc).padStart(2, "0")}`;
-  const periodo = cartao.dia_vencimento <= 25 ? "ATE_25" : "APOS_25";
+  const periodo: PeriodoDespesa =
+    cartao.dia_vencimento <= 15 ? "ATE_15" : "APOS_15";
   const descricao = `Fatura Cartão: ${cartao.nome}`;
-  const agora = agoraIso();
 
   if (idxExistente >= 0) {
     banco.lancamentos[idxExistente] = {
@@ -181,6 +191,7 @@ export function sincronizarFaturaNoBanco(
       eh_transferencia: 0,
       transferencia_uuid: null,
       observacao: null,
+      excluido_em: null,
       atualizado_em: agora,
       pendente_sync: 1,
     });
@@ -243,6 +254,7 @@ export async function salvarCartao(dados: {
         );
         for (const l of banco.lancamentos) {
           if (
+            !l.excluido_em &&
             l.cartao_sync_uuid === dados.sync_uuid &&
             l.tipo === "DESPESA" &&
             l.status !== "PAGO"
