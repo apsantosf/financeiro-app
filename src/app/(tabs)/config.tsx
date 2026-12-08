@@ -16,10 +16,14 @@ import {
 } from "react-native";
 import { CampoSenha } from "../../components/CampoSenha";
 import {
+  CartaoCredito,
   ContaBancaria,
   getConfig,
+  getUsuarioSyncId,
+  getUsuarioSyncPerfil,
   lerBanco,
   setConfig,
+  usuarioPodeOperar,
 } from "../../database/db";
 import {
   alterarSenha,
@@ -33,11 +37,16 @@ import {
   sinalizarBloqueioManual,
   StatusBiometria,
 } from "../../services/authService";
+import { listarCartoes } from "../../services/cartaoService";
 import {
   excluirContaBancaria,
+  getCartaoPrincipalLocalUuid,
   getContaPrincipalLocalUuid,
   listarContasBancarias,
+  resolverCartaoPadraoAtual,
+  resolverContaPadraoAtual,
   salvarContaBancaria,
+  setCartaoPrincipalLocalUuid,
   setContaPrincipalLocalUuid,
 } from "../../services/financeiroService";
 import {
@@ -51,6 +60,7 @@ import {
   numeroParaMoedaInput,
   parseMoedaInput,
 } from "../../utils/mascaras";
+import { webTooltip } from "../../utils/tooltip";
 import { avisar, brl, confirmar } from "../../utils/ui";
 
 const STATUS_BIO_INICIAL: StatusBiometria = {
@@ -67,10 +77,15 @@ export default function TelaConfig() {
   // Sincronização
   const [urlPc, setUrlPc] = useState("");
   const [tokenSync, setTokenSync] = useState("");
+  const [usuarioSyncId, setUsuarioSyncId] = useState(0);
   const [usuarioNome, setUsuarioNome] = useState("");
   const [usuarioPerfil, setUsuarioPerfil] = useState("");
   const [ultimoSync, setUltimoSync] = useState("Nunca sincronizado");
   const [pendentes, setPendentes] = useState(0);
+  const [contaPadraoAtual, setContaPadraoAtual] =
+    useState<ContaBancaria | null>(null);
+  const [cartaoPadraoAtual, setCartaoPadraoAtual] =
+    useState<CartaoCredito | null>(null);
 
   // Formulário de vínculo
   const [loginPc, setLoginPc] = useState("");
@@ -80,9 +95,11 @@ export default function TelaConfig() {
   );
   const [ocupadoSync, setOcupadoSync] = useState(false);
 
-  // Bancos e Cheque Especial
+  // Bancos, Cartões e Cheque Especial
   const [contas, setContas] = useState<ContaBancaria[]>([]);
+  const [cartoesAtivos, setCartoesAtivos] = useState<CartaoCredito[]>([]);
   const [contaLocalUuid, setContaLocalUuid] = useState("");
+  const [cartaoLocalUuid, setCartaoLocalUuid] = useState("");
   const [editContaUuid, setEditContaUuid] = useState<string | undefined>(
     undefined,
   );
@@ -92,6 +109,8 @@ export default function TelaConfig() {
   const [bancoLimite, setBancoLimite] = useState("");
   const [bancoSaldoInicial, setBancoSaldoInicial] = useState("");
   const [bancoPadrao, setBancoPadrao] = useState(false);
+  const [bancoUsuarioId, setBancoUsuarioId] = useState<number | null>(null);
+  const [bancoTitularNome, setBancoTitularNome] = useState<string | null>(null);
 
   // Segurança (Senha única + tempo de bloqueio + biometria)
   const [senhaAtual, setSenhaAtual] = useState("");
@@ -107,38 +126,48 @@ export default function TelaConfig() {
         ? "http://localhost:8000"
         : "http://192.168.0.72:8000";
 
-    const [
-      u,
-      t,
-      uNome,
-      uPerf,
-      ult,
-      listaContas,
-      banco,
-      tMin,
-      localUuid,
-      bioStatus,
-    ] = await Promise.all([
+    const [u, t, uId, uNome, uPerf, ult, tMin, bioStatus] = await Promise.all([
       getConfig("pc_url", defaultUrl),
       getConfig("sync_token", ""),
+      getUsuarioSyncId(),
       getConfig("sync_usuario_nome", ""),
-      getConfig("sync_usuario_perfil", ""),
+      getUsuarioSyncPerfil(),
       getConfig("ultimo_sync", "Nunca sincronizado"),
-      listarContasBancarias(),
-      lerBanco(),
       getTimeoutBloqueioMin(),
-      getContaPrincipalLocalUuid(),
       obterStatusBiometria(),
+    ]);
+
+    const [
+      listaContas,
+      listaCartoes,
+      banco,
+      localContaUuid,
+      localCartaoUuid,
+      contaEfetiva,
+      cartaoEfetivo,
+    ] = await Promise.all([
+      listarContasBancarias(),
+      listarCartoes(),
+      lerBanco(),
+      getContaPrincipalLocalUuid(),
+      getCartaoPrincipalLocalUuid(),
+      resolverContaPadraoAtual(),
+      resolverCartaoPadraoAtual(),
     ]);
 
     setUrlPc(u);
     setTokenSync(t === "fin_sync_2026" ? "" : t);
+    setUsuarioSyncId(uId);
     setUsuarioNome(uNome);
     setUsuarioPerfil(uPerf);
     setUltimoSync(ult);
     setContas(listaContas);
+    setCartoesAtivos(listaCartoes.filter((c) => c.ativo === 1));
     setTimeoutMin(tMin);
-    setContaLocalUuid(localUuid);
+    setContaLocalUuid(localContaUuid);
+    setCartaoLocalUuid(localCartaoUuid);
+    setContaPadraoAtual(contaEfetiva);
+    setCartaoPadraoAtual(cartaoEfetivo);
     setStatusBio(bioStatus);
 
     const qtdPend =
@@ -158,6 +187,8 @@ export default function TelaConfig() {
   );
 
   const estaVinculado = tokenSync.length > 20;
+  const podeEscrever = usuarioPerfil !== "VISUALIZADOR";
+  const ehAdmin = usuarioPerfil === "ADMIN";
 
   async function handleVincular() {
     if (!loginPc.trim() || !senhaPc) {
@@ -195,9 +226,14 @@ export default function TelaConfig() {
       const res = await sincronizarAgora();
       await carregar();
 
-      const msgExtra = res.pushBloqueado
-        ? "\n\nAviso: seu perfil é VISUALIZADOR — os dados do PC foram baixados, mas envios deste aparelho foram bloqueados."
-        : "";
+      let msgExtra = "";
+      if (res.pushBloqueado) {
+        msgExtra +=
+          "\n\nAviso: seu perfil é VISUALIZADOR — os dados do PC foram baixados, mas envios deste aparelho foram bloqueados.";
+      }
+      if (res.pushIgnoradosPermissao > 0) {
+        msgExtra += `\n\nAviso de titularidade: ${res.pushIgnoradosPermissao} registro(s) foram ignorados pelo servidor por pertencerem a banco/cartão particular de outro usuário.`;
+      }
 
       avisar(
         "Sincronização concluída",
@@ -253,6 +289,19 @@ export default function TelaConfig() {
   async function handleSelecionarContaLocal(uuid: string) {
     await setContaPrincipalLocalUuid(uuid);
     setContaLocalUuid(uuid);
+    const [contaEf, cartaoEf] = await Promise.all([
+      resolverContaPadraoAtual(),
+      resolverCartaoPadraoAtual(),
+    ]);
+    setContaPadraoAtual(contaEf);
+    setCartaoPadraoAtual(cartaoEf);
+  }
+
+  async function handleSelecionarCartaoLocal(uuid: string) {
+    await setCartaoPrincipalLocalUuid(uuid);
+    setCartaoLocalUuid(uuid);
+    const cartaoEf = await resolverCartaoPadraoAtual();
+    setCartaoPadraoAtual(cartaoEf);
   }
 
   function limparFormBanco() {
@@ -263,9 +312,15 @@ export default function TelaConfig() {
     setBancoLimite("");
     setBancoSaldoInicial("");
     setBancoPadrao(false);
+    setBancoUsuarioId(null);
+    setBancoTitularNome(null);
   }
 
   function iniciarEdicaoBanco(c: ContaBancaria) {
+    const podeEditarConta =
+      ehAdmin || usuarioPodeOperar(c.usuario_id, usuarioSyncId);
+    if (!podeEscrever || !podeEditarConta) return;
+
     setEditContaUuid(c.sync_uuid);
     setBancoNome(c.nome);
     setBancoAgencia(c.agencia ?? "");
@@ -275,9 +330,12 @@ export default function TelaConfig() {
       numeroParaMoedaInput(Number(c.saldo_inicial ?? 0), true),
     );
     setBancoPadrao(c.eh_padrao === 1);
+    setBancoUsuarioId(c.usuario_id ?? null);
+    setBancoTitularNome(c.titular_nome ?? null);
   }
 
   async function handleSalvarBanco() {
+    if (!podeEscrever) return;
     try {
       await salvarContaBancaria({
         sync_uuid: editContaUuid,
@@ -287,6 +345,8 @@ export default function TelaConfig() {
         limite_cheque_especial: parseMoedaInput(bancoLimite, false),
         saldo_inicial: parseMoedaInput(bancoSaldoInicial, true),
         eh_padrao: bancoPadrao ? 1 : 0,
+        usuario_id: bancoUsuarioId,
+        titular_nome: bancoTitularNome,
       });
       limparFormBanco();
       await carregar();
@@ -296,6 +356,10 @@ export default function TelaConfig() {
   }
 
   function handleExcluirBanco(c: ContaBancaria) {
+    const podeEditarConta =
+      ehAdmin || usuarioPodeOperar(c.usuario_id, usuarioSyncId);
+    if (!podeEscrever || !podeEditarConta) return;
+
     const detalhe = [
       c.agencia ? `Ag ${c.agencia}` : "",
       c.conta_corrente ? `CC ${c.conta_corrente}` : "",
@@ -450,6 +514,18 @@ export default function TelaConfig() {
                   <Text style={styles.bold}>{usuarioNome || "Conectado"}</Text>
                 </Text>
                 <Text style={styles.meta}>
+                  Banco padrão ativo:{" "}
+                  <Text style={styles.bold}>
+                    {contaPadraoAtual?.nome || "Não definido"}
+                  </Text>
+                </Text>
+                <Text style={styles.meta}>
+                  Cartão padrão ativo:{" "}
+                  <Text style={styles.bold}>
+                    {cartaoPadraoAtual?.nome || "Não definido"}
+                  </Text>
+                </Text>
+                <Text style={styles.meta}>
                   Última sincronização:{" "}
                   <Text style={styles.bold}>{ultimoSync}</Text>
                 </Text>
@@ -494,7 +570,7 @@ export default function TelaConfig() {
         </View>
       </View>
 
-      {/* Contas Bancárias e Cheque Especial */}
+      {/* Preferências de Padrão neste Aparelho + Bancos e Cheque Especial */}
       <View style={styles.card}>
         <View style={styles.cardHeaderRow}>
           <Text style={styles.cardHeaderText}>Bancos e Cheque Especial</Text>
@@ -504,11 +580,12 @@ export default function TelaConfig() {
           {contas.length > 0 ? (
             <>
               <Text style={[styles.label, { marginTop: 0 }]}>
-                Banco Principal neste Aparelho
+                Banco Padrão neste Aparelho
               </Text>
               <Text style={styles.helperText}>
-                Salvo apenas neste celular (não altera outros aparelhos). Em
-                "Automático", segue o banco do usuário no PC ou o padrão global.
+                Define o banco usado no Resumo do Mês, Cheque Especial e
+                pré-seleção de lançamentos. Em "Automático", segue o banco
+                padrão do seu usuário no PC.
               </Text>
               <View style={styles.timeoutGrid}>
                 <Pressable
@@ -529,121 +606,275 @@ export default function TelaConfig() {
                 </Pressable>
                 {contas.map((c) => {
                   const sel = contaLocalUuid === c.sync_uuid;
+                  const bloqueado = !usuarioPodeOperar(
+                    c.usuario_id,
+                    usuarioSyncId,
+                  );
                   return (
                     <Pressable
                       key={`loc-${c.sync_uuid}`}
+                      disabled={bloqueado}
                       style={[
                         styles.timeoutChip,
                         sel && styles.timeoutChipAtivo,
+                        bloqueado && styles.chipDesabilitado,
                       ]}
                       onPress={() => handleSelecionarContaLocal(c.sync_uuid)}
+                      {...webTooltip(
+                        bloqueado
+                          ? `Particular de ${c.titular_nome || "outro usuário"}`
+                          : undefined,
+                      )}
                     >
                       <Text
                         style={[
                           styles.timeoutChipText,
                           sel && styles.timeoutChipTextAtivo,
+                          bloqueado && styles.chipTextDesabilitado,
                         ]}
                       >
+                        {bloqueado ? "🔒 " : ""}
                         {c.nome}
                       </Text>
                     </Pressable>
                   );
                 })}
               </View>
-              <View style={styles.divider} />
             </>
           ) : null}
 
-          <Text style={styles.label}>Nome do Banco</Text>
-          <TextInput
-            style={styles.input}
-            value={bancoNome}
-            onChangeText={setBancoNome}
-            placeholder="Ex: Banco do Brasil, Itaú..."
-            placeholderTextColor="#9ca3af"
-          />
-
-          <View style={styles.row2}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.label}>Agência</Text>
-              <TextInput
-                style={styles.input}
-                value={bancoAgencia}
-                onChangeText={setBancoAgencia}
-                placeholder="Ex: 1234-5"
-                placeholderTextColor="#9ca3af"
-              />
-            </View>
-            <View style={{ flex: 1.3 }}>
-              <Text style={styles.label}>Conta Corrente</Text>
-              <TextInput
-                style={styles.input}
-                value={bancoConta}
-                onChangeText={setBancoConta}
-                placeholder="Ex: 56789-0"
-                placeholderTextColor="#9ca3af"
-              />
-            </View>
-          </View>
-
-          <View style={styles.row2}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.label}>Limite Cheque</Text>
-              <TextInput
-                style={styles.input}
-                value={bancoLimite}
-                onChangeText={(txt) =>
-                  setBancoLimite(formatarMoedaEntrada(txt, false))
-                }
-                keyboardType="number-pad"
-                placeholder="R$ 0,00"
-                placeholderTextColor="#9ca3af"
-              />
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.label}>Saldo Inicial (aceita "-")</Text>
-              <TextInput
-                style={styles.input}
-                value={bancoSaldoInicial}
-                onChangeText={(txt) =>
-                  setBancoSaldoInicial(formatarMoedaEntrada(txt, true))
-                }
-                keyboardType="numbers-and-punctuation"
-                placeholder="R$ 0,00"
-                placeholderTextColor="#9ca3af"
-              />
-            </View>
-          </View>
-
-          <Pressable
-            style={[
-              styles.padraoToggle,
-              bancoPadrao && styles.padraoToggleAtivo,
-            ]}
-            onPress={() => setBancoPadrao((v) => !v)}
-          >
-            <Text
-              style={[
-                styles.padraoToggleText,
-                bancoPadrao && styles.padraoToggleTextAtivo,
-              ]}
-            >
-              {bancoPadrao ? "☑" : "☐"} Conta padrão global do sistema
-            </Text>
-          </Pressable>
-
-          <View style={styles.btnRow}>
-            {editContaUuid ? (
-              <Pressable style={styles.btnSec} onPress={limparFormBanco}>
-                <Text style={styles.btnSecText}>Cancelar</Text>
-              </Pressable>
-            ) : null}
-            <Pressable style={styles.btnPrim} onPress={handleSalvarBanco}>
-              <Text style={styles.btnPrimText}>
-                {editContaUuid ? "Atualizar Conta" : "+ Adicionar Conta"}
+          {cartoesAtivos.length > 0 ? (
+            <>
+              <Text style={[styles.label, { marginTop: 12 }]}>
+                Cartão Padrão neste Aparelho
               </Text>
-            </Pressable>
-          </View>
+              <Text style={styles.helperText}>
+                Pré-selecionado ao lançar novas compras. Em "Automático", segue
+                o cartão padrão do seu usuário no PC.
+              </Text>
+              <View style={styles.timeoutGrid}>
+                <Pressable
+                  style={[
+                    styles.timeoutChip,
+                    cartaoLocalUuid === "" && styles.timeoutChipAtivo,
+                  ]}
+                  onPress={() => handleSelecionarCartaoLocal("")}
+                >
+                  <Text
+                    style={[
+                      styles.timeoutChipText,
+                      cartaoLocalUuid === "" && styles.timeoutChipTextAtivo,
+                    ]}
+                  >
+                    Automático
+                  </Text>
+                </Pressable>
+                {cartoesAtivos.map((ct) => {
+                  const sel = cartaoLocalUuid === ct.sync_uuid;
+                  const bloqueado = !usuarioPodeOperar(
+                    ct.usuario_id,
+                    usuarioSyncId,
+                  );
+                  return (
+                    <Pressable
+                      key={`loc-card-${ct.sync_uuid}`}
+                      disabled={bloqueado}
+                      style={[
+                        styles.timeoutChip,
+                        sel && styles.timeoutChipAtivo,
+                        bloqueado && styles.chipDesabilitado,
+                      ]}
+                      onPress={() => handleSelecionarCartaoLocal(ct.sync_uuid)}
+                      {...webTooltip(
+                        bloqueado
+                          ? `Particular de ${ct.titular_nome || "outro usuário"}`
+                          : undefined,
+                      )}
+                    >
+                      <Text
+                        style={[
+                          styles.timeoutChipText,
+                          sel && styles.timeoutChipTextAtivo,
+                          bloqueado && styles.chipTextDesabilitado,
+                        ]}
+                      >
+                        {bloqueado ? "🔒 " : ""}
+                        {ct.nome}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </>
+          ) : null}
+
+          {contas.length > 0 || cartoesAtivos.length > 0 ? (
+            <View style={styles.divider} />
+          ) : null}
+
+          {podeEscrever ? (
+            <>
+              <Text style={styles.label}>Nome do Banco</Text>
+              <TextInput
+                style={styles.input}
+                value={bancoNome}
+                onChangeText={setBancoNome}
+                placeholder="Ex: Banco do Brasil, Itaú..."
+                placeholderTextColor="#9ca3af"
+              />
+
+              <View style={styles.row2}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.label}>Agência</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={bancoAgencia}
+                    onChangeText={setBancoAgencia}
+                    placeholder="Ex: 1234-5"
+                    placeholderTextColor="#9ca3af"
+                  />
+                </View>
+                <View style={{ flex: 1.3 }}>
+                  <Text style={styles.label}>Conta Corrente</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={bancoConta}
+                    onChangeText={setBancoConta}
+                    placeholder="Ex: 56789-0"
+                    placeholderTextColor="#9ca3af"
+                  />
+                </View>
+              </View>
+
+              <View style={styles.row2}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.label}>Limite Cheque</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={bancoLimite}
+                    onChangeText={(txt) =>
+                      setBancoLimite(formatarMoedaEntrada(txt, false))
+                    }
+                    keyboardType="number-pad"
+                    placeholder="R$ 0,00"
+                    placeholderTextColor="#9ca3af"
+                  />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.label}>Saldo Inicial (aceita "-")</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={bancoSaldoInicial}
+                    onChangeText={(txt) =>
+                      setBancoSaldoInicial(formatarMoedaEntrada(txt, true))
+                    }
+                    keyboardType="numbers-and-punctuation"
+                    placeholder="R$ 0,00"
+                    placeholderTextColor="#9ca3af"
+                  />
+                </View>
+              </View>
+
+              {usuarioSyncId > 0 ? (
+                <>
+                  <Text style={styles.label}>Titularidade da Conta</Text>
+                  <View style={styles.timeoutGrid}>
+                    <Pressable
+                      style={[
+                        styles.timeoutChip,
+                        bancoUsuarioId === null && styles.chipAzulAtivo,
+                      ]}
+                      onPress={() => {
+                        setBancoUsuarioId(null);
+                        setBancoTitularNome(null);
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.timeoutChipText,
+                          bancoUsuarioId === null &&
+                            styles.timeoutChipTextAtivo,
+                        ]}
+                      >
+                        Compartilhado / Empresa
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      style={[
+                        styles.timeoutChip,
+                        bancoUsuarioId === usuarioSyncId &&
+                          styles.chipAzulAtivo,
+                      ]}
+                      onPress={() => {
+                        setBancoUsuarioId(usuarioSyncId);
+                        setBancoTitularNome(usuarioNome || "Meu particular");
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.timeoutChipText,
+                          bancoUsuarioId === usuarioSyncId &&
+                            styles.timeoutChipTextAtivo,
+                        ]}
+                      >
+                        Particular ({usuarioNome || "Meu"})
+                      </Text>
+                    </Pressable>
+                    {bancoUsuarioId !== null &&
+                    bancoUsuarioId !== usuarioSyncId ? (
+                      <View style={[styles.timeoutChip, styles.chipAzulAtivo]}>
+                        <Text
+                          style={[
+                            styles.timeoutChipText,
+                            styles.timeoutChipTextAtivo,
+                          ]}
+                        >
+                          Particular ({bancoTitularNome || `#${bancoUsuarioId}`}
+                          )
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                </>
+              ) : null}
+
+              <Pressable
+                style={[
+                  styles.padraoToggle,
+                  bancoPadrao && styles.padraoToggleAtivo,
+                ]}
+                onPress={() => setBancoPadrao((v) => !v)}
+              >
+                <Text
+                  style={[
+                    styles.padraoToggleText,
+                    bancoPadrao && styles.padraoToggleTextAtivo,
+                  ]}
+                >
+                  {bancoPadrao ? "☑" : "☐"} Conta padrão global do sistema
+                </Text>
+              </Pressable>
+
+              <View style={styles.btnRow}>
+                {editContaUuid ? (
+                  <Pressable style={styles.btnSec} onPress={limparFormBanco}>
+                    <Text style={styles.btnSecText}>Cancelar</Text>
+                  </Pressable>
+                ) : null}
+                <Pressable style={styles.btnPrim} onPress={handleSalvarBanco}>
+                  <Text style={styles.btnPrimText}>
+                    {editContaUuid ? "Atualizar Conta" : "+ Adicionar Conta"}
+                  </Text>
+                </Pressable>
+              </View>
+            </>
+          ) : (
+            <View style={styles.bannerLeitura}>
+              <Text style={styles.bannerLeituraText}>
+                Perfil Visualizador — cadastro de contas somente leitura.
+              </Text>
+            </View>
+          )}
 
           {contas.length === 0 ? (
             <Text style={styles.emptyText}>Nenhuma conta cadastrada.</Text>
@@ -657,6 +888,9 @@ export default function TelaConfig() {
                   .filter(Boolean)
                   .join(" • ");
                 const ehPadraoRow = c.eh_padrao === 1;
+                const podeEditarConta =
+                  podeEscrever &&
+                  (ehAdmin || usuarioPodeOperar(c.usuario_id, usuarioSyncId));
 
                 return (
                   <View
@@ -671,13 +905,16 @@ export default function TelaConfig() {
                         style={{
                           flexDirection: "row",
                           alignItems: "center",
+                          flexWrap: "wrap",
                           gap: 6,
                         }}
                       >
                         <Text style={styles.bold}>{c.nome}</Text>
                         {ehPadraoRow ? (
                           <View style={styles.badgePadrao}>
-                            <Text style={styles.badgePadraoText}>Padrão</Text>
+                            <Text style={styles.badgePadraoText}>
+                              Padrão Global
+                            </Text>
                           </View>
                         ) : null}
                       </View>
@@ -685,20 +922,34 @@ export default function TelaConfig() {
                         <Text style={styles.metaConta}>{infoConta}</Text>
                       ) : null}
                       <Text style={styles.meta}>
+                        Titular:{" "}
+                        {c.usuario_id
+                          ? c.titular_nome || `Usuário #${c.usuario_id}`
+                          : "Compartilhado / Empresa"}
+                      </Text>
+                      <Text style={styles.meta}>
                         Saldo ini.: {brl(Number(c.saldo_inicial ?? 0))} •
                         Limite: {brl(c.limite_cheque_especial)}
                       </Text>
                     </View>
-                    <View style={styles.bancoActions}>
-                      <Pressable onPress={() => iniciarEdicaoBanco(c)}>
-                        <Text style={styles.linkEdit}>Editar</Text>
-                      </Pressable>
-                      {!ehPadraoRow ? (
-                        <Pressable onPress={() => handleExcluirBanco(c)}>
-                          <Text style={styles.linkDel}>Excluir</Text>
+                    {podeEditarConta ? (
+                      <View style={styles.bancoActions}>
+                        <Pressable onPress={() => iniciarEdicaoBanco(c)}>
+                          <Text style={styles.linkEdit}>Editar</Text>
                         </Pressable>
-                      ) : null}
-                    </View>
+                        {!ehPadraoRow ? (
+                          <Pressable onPress={() => handleExcluirBanco(c)}>
+                            <Text style={styles.linkDel}>Excluir</Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    ) : podeEscrever && c.usuario_id ? (
+                      <View style={styles.badgeBloqueado}>
+                        <Text style={styles.badgeBloqueadoText}>
+                          🔒 {c.titular_nome || "Particular"}
+                        </Text>
+                      </View>
+                    ) : null}
                   </View>
                 );
               })}
@@ -816,6 +1067,8 @@ export default function TelaConfig() {
       >
         <Text style={styles.btnBloquearText}>Bloquear Aplicação</Text>
       </Pressable>
+
+      <Text style={styles.versaoRodape}>APP Financeiro v1.5.0</Text>
     </ScrollView>
   );
 }
@@ -869,6 +1122,20 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#e5e7eb",
   },
+  bannerLeitura: {
+    backgroundColor: "#cff4fc",
+    borderWidth: 1,
+    borderColor: "#9eeaf9",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  bannerLeituraText: {
+    color: "#055160",
+    fontSize: 12,
+    fontWeight: "700",
+    textAlign: "center",
+  },
   row2: { flexDirection: "row", gap: 8 },
   meta: { fontSize: 12, color: "#4b5563", marginBottom: 4 },
   metaConta: { fontSize: 11, color: "#6b7280", marginTop: 1, marginBottom: 2 },
@@ -917,6 +1184,15 @@ const styles = StyleSheet.create({
     borderRadius: 99,
   },
   badgePadraoText: { color: "#111827", fontSize: 10, fontWeight: "700" },
+  badgeBloqueado: {
+    backgroundColor: "#f3f4f6",
+    borderWidth: 1,
+    borderColor: "#d1d5db",
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+  },
+  badgeBloqueadoText: { fontSize: 10, fontWeight: "600", color: "#6b7280" },
   timeoutGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -934,6 +1210,15 @@ const styles = StyleSheet.create({
     backgroundColor: "#198754",
     borderColor: "#198754",
   },
+  chipAzulAtivo: {
+    backgroundColor: "#0d6efd",
+    borderColor: "#0d6efd",
+  },
+  chipDesabilitado: {
+    backgroundColor: "#f3f4f6",
+    borderColor: "#e5e7eb",
+    opacity: 0.65,
+  },
   timeoutChipText: {
     fontSize: 12,
     fontWeight: "600",
@@ -941,6 +1226,9 @@ const styles = StyleSheet.create({
   },
   timeoutChipTextAtivo: {
     color: "#fff",
+  },
+  chipTextDesabilitado: {
+    color: "#9ca3af",
   },
   divider: {
     height: 1,
@@ -1021,4 +1309,10 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   btnBloquearText: { color: "#fff", fontWeight: "700", fontSize: 14 },
+  versaoRodape: {
+    textAlign: "center",
+    fontSize: 11,
+    color: "#9ca3af",
+    marginTop: 12,
+  },
 });

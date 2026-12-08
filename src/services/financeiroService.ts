@@ -8,12 +8,15 @@ import {
   DespesaDiaria,
   gerarUuid,
   getConfig,
+  getUsuarioSyncId,
+  getUsuarioSyncPerfil,
   Lancamento,
   lerBanco,
   ParcelaCartao,
   PeriodoDespesa,
   salvarBanco,
   setConfig,
+  usuarioPodeOperar,
 } from "../database/db";
 import {
   AvisoDataNaoUtil,
@@ -29,10 +32,24 @@ import {
   UsoLimiteCartao,
 } from "./cartaoService";
 
+export interface LancamentoDetalhado extends Lancamento {
+  conta_nome: string | null;
+  conta_titular_nome: string | null;
+  cartao_titular_nome: string | null;
+  pode_operar: boolean;
+}
+
+export interface CartaoAtivoDetalhado extends CartaoCredito {
+  conta_nome: string | null;
+  pode_operar: boolean;
+  eh_padrao_usuario: boolean;
+}
+
 export interface ParcelaDetalhada extends ParcelaCartao {
   descricao: string;
   data_compra: string;
   cartao_nome: string;
+  pode_operar: boolean;
 }
 
 export interface AlertaNaoUtil {
@@ -43,6 +60,8 @@ export interface AlertaNaoUtil {
 
 export interface ContaComSaldo extends ContaBancaria {
   saldo_atual: number;
+  pode_operar: boolean;
+  eh_padrao_usuario: boolean;
 }
 
 export interface ResumoBancos {
@@ -52,9 +71,28 @@ export interface ResumoBancos {
   somaTotal: number;
 }
 
+export interface ResumoContaPadrao {
+  saldo_anterior: number;
+  rec_total: number;
+  rec_pago: number;
+  rec_agendado: number;
+  rec_pendente: number;
+  desp_total: number;
+  desp_pago: number;
+  desp_agendado: number;
+  desp_pendente: number;
+  gastos_diversos: number;
+  aplicacao_paga: number;
+  transf_liquido: number;
+  transf_liquido_pg: number;
+  total_geral_projetado: number;
+  saldo_real: number;
+}
+
 export interface ExtratoConta {
   conta: ContaBancaria;
-  movimentos: Lancamento[];
+  podeOperarConta: boolean;
+  movimentos: LancamentoDetalhado[];
   totalDiarias: number;
   saldoAnterior: number;
   entradasMes: number;
@@ -65,12 +103,15 @@ export interface ExtratoConta {
 }
 
 export interface DadosMes {
-  contaPadrao: ContaBancaria | null;
+  usuarioSyncId: number;
+  contaPadrao: ContaComSaldo | null;
+  cartaoPadrao: CartaoAtivoDetalhado | null;
   ehPadraoGlobal: boolean;
-  lancamentos: Lancamento[];
-  transferencias: Lancamento[];
+  resumoContaPadrao: ResumoContaPadrao;
+  lancamentos: LancamentoDetalhado[];
+  transferencias: LancamentoDetalhado[];
   diarias: DespesaDiaria[];
-  cartoesAtivos: CartaoCredito[];
+  cartoesAtivos: CartaoAtivoDetalhado[];
   usoLimiteCartoes: Record<string, UsoLimiteCartao>;
   parcelasCartao: ParcelaDetalhada[];
   saldoMesAnterior: number;
@@ -162,6 +203,53 @@ function ajustarDiaNaCompetencia(
   if (!ano || !mes) return null;
   const ultimoDia = new Date(ano, mes, 0).getDate();
   return `${competencia}-${String(Math.min(dia, ultimoDia)).padStart(2, "0")}`;
+}
+
+function verificarPermissaoContaNoBanco(
+  banco: BancoLocal,
+  contaUuid: string | null | undefined,
+  usuarioId: number,
+): void {
+  if (!contaUuid) return;
+  const conta = banco.contas_bancarias.find(
+    (c) => c.sync_uuid === contaUuid && !c.excluido_em,
+  );
+  if (!conta) return;
+  if (!usuarioPodeOperar(conta.usuario_id, usuarioId)) {
+    const dono = conta.titular_nome || "outro usuário";
+    throw new Error(
+      `Acesso negado: o banco '${conta.nome}' é particular de ${dono}.`,
+    );
+  }
+}
+
+function verificarPermissaoCartaoNoBanco(
+  banco: BancoLocal,
+  cartaoUuid: string | null | undefined,
+  usuarioId: number,
+): void {
+  if (!cartaoUuid) return;
+  const cartao = banco.cartoes_credito.find((c) => c.sync_uuid === cartaoUuid);
+  if (!cartao) return;
+  if (!usuarioPodeOperar(cartao.usuario_id, usuarioId)) {
+    const dono = cartao.titular_nome || "outro usuário";
+    throw new Error(
+      `Acesso negado: o cartão '${cartao.nome}' é particular de ${dono}.`,
+    );
+  }
+}
+
+function verificarPermissaoLancamentoNoBanco(
+  banco: BancoLocal,
+  lancamento: Lancamento,
+  usuarioId: number,
+): void {
+  verificarPermissaoContaNoBanco(banco, lancamento.conta_sync_uuid, usuarioId);
+  verificarPermissaoCartaoNoBanco(
+    banco,
+    lancamento.cartao_sync_uuid,
+    usuarioId,
+  );
 }
 
 export function identificarLancamentosEstornados(
@@ -291,13 +379,28 @@ export async function setContaPrincipalLocalUuid(
   await setConfig("conta_principal_local_uuid", contaUuid.trim());
 }
 
+export async function getCartaoPrincipalLocalUuid(): Promise<string> {
+  return getConfig("cartao_principal_local_uuid", "");
+}
+
+export async function setCartaoPrincipalLocalUuid(
+  cartaoUuid: string,
+): Promise<void> {
+  await setConfig("cartao_principal_local_uuid", cartaoUuid.trim());
+}
+
 /**
- * Resolve o banco efetivo neste aparelho (fora do sync, sem conflito entre celulares):
- * 1) Escolha local explícita no aparelho (Config)
- * 2) Banco padrão do usuário definido no PC (recebido no sync)
- * 3) Banco padrão global do sistema (eh_padrao = 1)
+ * Resolve o banco padrão efetivo para o usuário neste aparelho:
+ * 1) Escolha local explícita no aparelho (se operável pelo usuário)
+ * 2) Banco padrão do usuário configurado no PC (recebido no sync, se operável)
+ * 3) Primeira conta particular vinculada ao usuário logado
+ * 4) Conta padrão global (se operável) ou primeira conta compartilhada
+ * 5) Fallback: conta padrão global
  */
-async function resolverContaEfetiva(banco: BancoLocal): Promise<{
+async function resolverContaEfetiva(
+  banco: BancoLocal,
+  usuarioId: number,
+): Promise<{
   conta: ContaBancaria | null;
   padraoGlobal: ContaBancaria | null;
   ehPadraoGlobal: boolean;
@@ -310,12 +413,26 @@ async function resolverContaEfetiva(banco: BancoLocal): Promise<{
     getConfig("sync_usuario_conta_padrao_uuid", ""),
   ]);
 
+  const operavel = (
+    c: ContaBancaria | undefined | null,
+  ): ContaBancaria | null =>
+    c && usuarioPodeOperar(c.usuario_id, usuarioId) ? c : null;
+
   let escolhida: ContaBancaria | null = null;
   if (localUuid) {
-    escolhida = ativas.find((c) => c.sync_uuid === localUuid) ?? null;
+    escolhida = operavel(ativas.find((c) => c.sync_uuid === localUuid));
   }
   if (!escolhida && usuarioPcUuid) {
-    escolhida = ativas.find((c) => c.sync_uuid === usuarioPcUuid) ?? null;
+    escolhida = operavel(ativas.find((c) => c.sync_uuid === usuarioPcUuid));
+  }
+  if (!escolhida && usuarioId > 0) {
+    escolhida = ativas.find((c) => c.usuario_id === usuarioId) ?? null;
+  }
+  if (!escolhida) {
+    escolhida = operavel(padraoGlobal);
+  }
+  if (!escolhida) {
+    escolhida = ativas.find((c) => !c.usuario_id) ?? null;
   }
   if (!escolhida) {
     escolhida = padraoGlobal;
@@ -326,6 +443,76 @@ async function resolverContaEfetiva(banco: BancoLocal): Promise<{
   );
 
   return { conta: escolhida, padraoGlobal, ehPadraoGlobal };
+}
+
+/**
+ * Resolve o cartão de crédito padrão efetivo para o usuário neste aparelho:
+ * 1) Escolha local explícita (se ativo e operável)
+ * 2) Cartão padrão do usuário vindo do PC (se ativo e operável)
+ * 3) Primeiro cartão particular do usuário logado
+ * 4) Cartão compartilhado vinculado à conta padrão do usuário
+ * 5) Primeiro cartão compartilhado ou fallback para primeiro ativo
+ */
+async function resolverCartaoEfetivo(
+  banco: BancoLocal,
+  usuarioId: number,
+  contaPadraoUuid: string | null,
+): Promise<CartaoCredito | null> {
+  const ativos = banco.cartoes_credito
+    .filter((c) => c.ativo === 1)
+    .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
+
+  if (ativos.length === 0) return null;
+
+  const [localUuid, usuarioPcUuid] = await Promise.all([
+    getConfig("cartao_principal_local_uuid", ""),
+    getConfig("sync_usuario_cartao_padrao_uuid", ""),
+  ]);
+
+  const operavel = (
+    c: CartaoCredito | undefined | null,
+  ): CartaoCredito | null =>
+    c && usuarioPodeOperar(c.usuario_id, usuarioId) ? c : null;
+
+  let escolhido: CartaoCredito | null = null;
+  if (localUuid) {
+    escolhido = operavel(ativos.find((c) => c.sync_uuid === localUuid));
+  }
+  if (!escolhido && usuarioPcUuid) {
+    escolhido = operavel(ativos.find((c) => c.sync_uuid === usuarioPcUuid));
+  }
+  if (!escolhido && usuarioId > 0) {
+    escolhido = ativos.find((c) => c.usuario_id === usuarioId) ?? null;
+  }
+  if (!escolhido && contaPadraoUuid) {
+    escolhido =
+      ativos.find(
+        (c) =>
+          c.conta_sync_uuid === contaPadraoUuid &&
+          usuarioPodeOperar(c.usuario_id, usuarioId),
+      ) ?? null;
+  }
+  if (!escolhido) {
+    escolhido = ativos.find((c) => !c.usuario_id) ?? null;
+  }
+  return escolhido ?? ativos[0];
+}
+
+export async function resolverContaPadraoAtual(): Promise<ContaBancaria | null> {
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
+  return (await resolverContaEfetiva(banco, usuarioId)).conta;
+}
+
+export async function resolverCartaoPadraoAtual(): Promise<CartaoCredito | null> {
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
+  const { conta } = await resolverContaEfetiva(banco, usuarioId);
+  return resolverCartaoEfetivo(banco, usuarioId, conta?.sync_uuid ?? null);
 }
 
 function pertenceAConta(
@@ -394,9 +581,126 @@ function calcularSaldoAcumuladoConta(
   return round2(Number(conta.saldo_inicial ?? 0) + saldoLanc - saldoDiar);
 }
 
+function calcularResumoMesConta(
+  banco: BancoLocal,
+  conta: ContaBancaria | null,
+  competencia: string,
+  ehPadraoGlobal: boolean,
+): ResumoContaPadrao {
+  const vazio: ResumoContaPadrao = {
+    saldo_anterior: 0,
+    rec_total: 0,
+    rec_pago: 0,
+    rec_agendado: 0,
+    rec_pendente: 0,
+    desp_total: 0,
+    desp_pago: 0,
+    desp_agendado: 0,
+    desp_pendente: 0,
+    gastos_diversos: 0,
+    aplicacao_paga: 0,
+    transf_liquido: 0,
+    transf_liquido_pg: 0,
+    total_geral_projetado: 0,
+    saldo_real: 0,
+  };
+
+  if (!conta) return vazio;
+
+  const saldoAnterior = calcularSaldoAnteriorConta(
+    banco,
+    conta,
+    competencia,
+    ehPadraoGlobal,
+  );
+
+  const linhas = banco.lancamentos.filter(
+    (l) =>
+      !l.excluido_em &&
+      l.competencia === competencia &&
+      pertenceAConta(l.conta_sync_uuid, conta.sync_uuid, ehPadraoGlobal),
+  );
+
+  const gastosDiversos = round2(
+    banco.despesas_diarias
+      .filter(
+        (d) =>
+          !d.excluido_em &&
+          d.competencia === competencia &&
+          pertenceAConta(d.conta_sync_uuid, conta.sync_uuid, ehPadraoGlobal),
+      )
+      .reduce((acc, d) => acc + d.valor, 0),
+  );
+
+  let rec_total = 0;
+  let rec_pago = 0;
+  let rec_agendado = 0;
+  let rec_pendente = 0;
+  let desp_total = gastosDiversos;
+  let desp_pago = gastosDiversos;
+  let desp_agendado = 0;
+  let desp_pendente = 0;
+  let aplicacao_paga = 0;
+  let transf_liquido = 0;
+  let transf_liquido_pg = 0;
+
+  for (const l of linhas) {
+    if (l.eh_transferencia === 1) {
+      if (l.tipo === "RECEITA") {
+        transf_liquido += l.valor;
+        if (l.status === "PAGO") transf_liquido_pg += l.valor;
+      } else {
+        transf_liquido -= l.valor;
+        if (l.status === "PAGO") transf_liquido_pg -= l.valor;
+      }
+      continue;
+    }
+
+    if (l.tipo === "RECEITA") {
+      rec_total += l.valor;
+      if (l.status === "PAGO") rec_pago += l.valor;
+      else if (l.status === "AGENDADO") rec_agendado += l.valor;
+      else rec_pendente += l.valor;
+    } else if (l.tipo === "DESPESA") {
+      desp_total += l.valor;
+      if (l.status === "PAGO") desp_pago += l.valor;
+      else if (l.status === "AGENDADO") desp_agendado += l.valor;
+      else desp_pendente += l.valor;
+    } else if (l.tipo === "APLICACAO" && l.status === "PAGO") {
+      aplicacao_paga += l.valor;
+    }
+  }
+
+  const total_geral_projetado = round2(
+    saldoAnterior + rec_total - desp_total - aplicacao_paga + transf_liquido,
+  );
+  const saldo_real = round2(
+    saldoAnterior + rec_pago - desp_pago - aplicacao_paga + transf_liquido_pg,
+  );
+
+  return {
+    saldo_anterior: round2(saldoAnterior),
+    rec_total: round2(rec_total),
+    rec_pago: round2(rec_pago),
+    rec_agendado: round2(rec_agendado),
+    rec_pendente: round2(rec_pendente),
+    desp_total: round2(desp_total),
+    desp_pago: round2(desp_pago),
+    desp_agendado: round2(desp_agendado),
+    desp_pendente: round2(desp_pendente),
+    gastos_diversos: gastosDiversos,
+    aplicacao_paga: round2(aplicacao_paga),
+    transf_liquido: round2(transf_liquido),
+    transf_liquido_pg: round2(transf_liquido_pg),
+    total_geral_projetado,
+    saldo_real,
+  };
+}
+
 function montarResumoBancos(
   banco: BancoLocal,
   competencia: string,
+  usuarioId: number,
   contaDestaqueUuid?: string | null,
 ): ResumoBancos {
   const ativas = ordenarContasAtivas(banco.contas_bancarias);
@@ -420,14 +724,16 @@ function montarResumoBancos(
       competencia,
       ehPadraoGlobal,
     );
-    const comSaldo: ContaComSaldo = { ...c, saldo_atual: saldoAtual };
+    const ehDestaque = destaqueUuid !== null && c.sync_uuid === destaqueUuid;
+    const comSaldo: ContaComSaldo = {
+      ...c,
+      saldo_atual: saldoAtual,
+      pode_operar: usuarioPodeOperar(c.usuario_id, usuarioId),
+      eh_padrao_usuario: ehDestaque,
+    };
     somaTotal += saldoAtual;
 
-    if (
-      destaqueUuid !== null &&
-      c.sync_uuid === destaqueUuid &&
-      contaDestaque === null
-    ) {
+    if (ehDestaque && contaDestaque === null) {
       contaDestaque = comSaldo;
     } else {
       contasSecundarias.push(comSaldo);
@@ -449,33 +755,52 @@ function montarResumoBancos(
 export async function getResumoBancos(
   competencia: string,
 ): Promise<ResumoBancos> {
-  const banco = await lerBanco();
-  const { conta } = await resolverContaEfetiva(banco);
-  return montarResumoBancos(banco, competencia, conta?.sync_uuid ?? null);
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
+  const { conta } = await resolverContaEfetiva(banco, usuarioId);
+  return montarResumoBancos(
+    banco,
+    competencia,
+    usuarioId,
+    conta?.sync_uuid ?? null,
+  );
 }
 
 export async function getDadosMes(competencia: string): Promise<DadosMes> {
-  const banco = await lerBanco();
-  const { conta: contaFoco, ehPadraoGlobal } =
-    await resolverContaEfetiva(banco);
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
+  const { conta: contaFoco, ehPadraoGlobal } = await resolverContaEfetiva(
+    banco,
+    usuarioId,
+  );
   const resumoBancos = montarResumoBancos(
     banco,
     competencia,
+    usuarioId,
     contaFoco?.sync_uuid ?? null,
   );
   const contaPadrao = resumoBancos.contaPadrao;
+  const cartaoPadraoRaw = await resolverCartaoEfetivo(
+    banco,
+    usuarioId,
+    contaPadrao?.sync_uuid ?? null,
+  );
+  const cartaoPadraoUuid = cartaoPadraoRaw?.sync_uuid ?? null;
 
-  const todosLancMes = banco.lancamentos
-    .filter((l) => {
-      if (l.excluido_em) return false;
-      if (l.competencia !== competencia) return false;
-      if (!contaPadrao) return true;
-      return pertenceAConta(
-        l.conta_sync_uuid,
-        contaPadrao.sync_uuid,
-        ehPadraoGlobal,
-      );
-    })
+  const mapaContas = new Map(
+    banco.contas_bancarias.map((c) => [c.sync_uuid, c]),
+  );
+  const mapaCartoes = new Map(
+    banco.cartoes_credito.map((c) => [c.sync_uuid, c]),
+  );
+
+  // 1. TODOS os lançamentos ativos do mês (visão consolidada da família/empresa)
+  const todosLancMes: LancamentoDetalhado[] = banco.lancamentos
+    .filter((l) => !l.excluido_em && l.competencia === competencia)
     .sort((a, b) => {
       if (a.eh_transferencia !== b.eh_transferencia) {
         return a.eh_transferencia - b.eh_transferencia;
@@ -487,68 +812,49 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
       const va = a.data_vencimento ?? "9999-99-99";
       const vb = b.data_vencimento ?? "9999-99-99";
       return va.localeCompare(vb);
+    })
+    .map((l) => {
+      const contaItem = l.conta_sync_uuid
+        ? mapaContas.get(l.conta_sync_uuid)
+        : undefined;
+      const cartaoItem = l.cartao_sync_uuid
+        ? mapaCartoes.get(l.cartao_sync_uuid)
+        : undefined;
+      const podeOp =
+        usuarioPodeOperar(contaItem?.usuario_id, usuarioId) &&
+        usuarioPodeOperar(cartaoItem?.usuario_id, usuarioId);
+
+      return {
+        ...l,
+        conta_nome: contaItem?.nome ?? null,
+        conta_titular_nome: contaItem?.titular_nome ?? null,
+        cartao_titular_nome: cartaoItem?.titular_nome ?? null,
+        pode_operar: podeOp,
+      };
     });
 
   const lancamentos = todosLancMes.filter((l) => l.eh_transferencia !== 1);
   const transferencias = todosLancMes.filter((l) => l.eh_transferencia === 1);
   const estornadosSet = identificarLancamentosEstornados(lancamentos);
 
+  // 2. TODAS as despesas diárias ativas do mês (visão consolidada)
   const diarias = banco.despesas_diarias
-    .filter((d) => {
-      if (d.competencia !== competencia || d.excluido_em) return false;
-      if (!contaPadrao) return true;
-      return pertenceAConta(
-        d.conta_sync_uuid,
-        contaPadrao.sync_uuid,
-        ehPadraoGlobal,
-      );
-    })
+    .filter((d) => d.competencia === competencia && !d.excluido_em)
     .sort((a, b) => b.data_gasto.localeCompare(a.data_gasto));
 
   const totalDiarias = round2(diarias.reduce((acc, d) => acc + d.valor, 0));
 
-  // Saldo acumulado (PAGO) de meses anteriores + saldo_inicial da conta em foco
-  let saldoMesAnterior = 0;
-  if (contaPadrao) {
-    saldoMesAnterior = calcularSaldoAnteriorConta(
-      banco,
-      contaPadrao,
-      competencia,
-      ehPadraoGlobal,
-    );
-  } else {
-    const saldoAntLanc = banco.lancamentos
-      .filter(
-        (l) =>
-          !l.excluido_em && l.competencia < competencia && l.status === "PAGO",
-      )
-      .reduce((acc, l) => acc + (l.tipo === "RECEITA" ? l.valor : -l.valor), 0);
-    const saldoAntDiar = banco.despesas_diarias
-      .filter((d) => d.competencia < competencia && !d.excluido_em)
-      .reduce((acc, d) => acc + d.valor, 0);
-    saldoMesAnterior = round2(saldoAntLanc - saldoAntDiar);
-  }
-
+  // 3. Subtotais consolidados das listas exibidas
   let despesa_p1 = 0;
   let despesa_p2 = 0;
   let receita_prevista = 0;
   let receita_paga = 0;
   let despesa_paga = 0;
   let aplicacao_paga = 0;
-
   let transferencia_entradas = 0;
   let transferencia_saidas = 0;
   let transferencia_liquido = 0;
   let transferencia_liquido_pg = 0;
-
-  const resumo = {
-    rec_pago: 0,
-    rec_agendado: 0,
-    rec_pendente: 0,
-    desp_pago: totalDiarias,
-    desp_agendado: 0,
-    desp_pendente: 0,
-  };
 
   const alertasDiaNaoUtil: AlertaNaoUtil[] = [];
 
@@ -556,25 +862,10 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
     if (l.tipo === "DESPESA") {
       if (l.periodo === "ATE_15") despesa_p1 += l.valor;
       else despesa_p2 += l.valor;
-
-      if (l.status === "PAGO") {
-        despesa_paga += l.valor;
-        resumo.desp_pago += l.valor;
-      } else if (l.status === "AGENDADO") {
-        resumo.desp_agendado += l.valor;
-      } else {
-        resumo.desp_pendente += l.valor;
-      }
+      if (l.status === "PAGO") despesa_paga += l.valor;
     } else if (l.tipo === "RECEITA") {
       receita_prevista += l.valor;
-      if (l.status === "PAGO") {
-        receita_paga += l.valor;
-        resumo.rec_pago += l.valor;
-      } else if (l.status === "AGENDADO") {
-        resumo.rec_agendado += l.valor;
-      } else {
-        resumo.rec_pendente += l.valor;
-      }
+      if (l.status === "PAGO") receita_paga += l.valor;
     } else if (l.tipo === "APLICACAO" && l.status === "PAGO") {
       aplicacao_paga += l.valor;
     }
@@ -623,42 +914,60 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
   const saldo_real = round2(
     receita_paga - despesa_paga - aplicacao_paga + transferencia_liquido_pg,
   );
-  const total_geral_projetado = round2(saldoMesAnterior + total_geral);
-  const saldo_real_acumulado = round2(saldoMesAnterior + saldo_real);
 
-  // Cheque especial (conta em foco; fallback para soma dos bancos ativos)
+  // 4. Resumo do Mês e Cheque Especial estritamente do BANCO PADRÃO do usuário logado
+  const resumoContaPadrao = calcularResumoMesConta(
+    banco,
+    contaPadrao,
+    competencia,
+    ehPadraoGlobal,
+  );
+  const saldoMesAnterior = resumoContaPadrao.saldo_anterior;
+  const total_geral_projetado = resumoContaPadrao.total_geral_projetado;
+  const saldo_real_acumulado = resumoContaPadrao.saldo_real;
+
   const limiteCheque = contaPadrao
     ? Number(contaPadrao.limite_cheque_especial ?? 0)
-    : banco.contas_bancarias
-        .filter((c) => !c.excluido_em)
-        .reduce((acc, c) => acc + c.limite_cheque_especial, 0);
-
+    : 0;
   const usandoCheque = saldo_real_acumulado < 0;
   const valorUsado = usandoCheque ? Math.abs(saldo_real_acumulado) : 0;
   const disponivel = Math.max(0, round2(limiteCheque - valorUsado));
   const excedido = Math.max(0, round2(valorUsado - limiteCheque));
 
-  // Cartões ativos (priorizando os vinculados à conta em foco) + limite + parcelas do mês
-  const cartaoEhFoco = (ct: CartaoCredito): boolean => {
-    if (!contaPadrao) return false;
-    if (ct.conta_sync_uuid === contaPadrao.sync_uuid) return true;
-    return ehPadraoGlobal && !ct.conta_sync_uuid;
-  };
-
-  const cartoesAtivos = banco.cartoes_credito
+  // 5. TODOS os cartões ativos (priorizando cartão padrão e cartões do usuário)
+  const cartoesAtivos: CartaoAtivoDetalhado[] = banco.cartoes_credito
     .filter((c) => c.ativo === 1)
+    .map((c) => {
+      const contaCard = c.conta_sync_uuid
+        ? mapaContas.get(c.conta_sync_uuid)
+        : undefined;
+      return {
+        ...c,
+        conta_nome: contaCard && !contaCard.excluido_em ? contaCard.nome : null,
+        pode_operar: usuarioPodeOperar(c.usuario_id, usuarioId),
+        eh_padrao_usuario:
+          cartaoPadraoUuid !== null && c.sync_uuid === cartaoPadraoUuid,
+      };
+    })
     .sort((a, b) => {
-      const fA = cartaoEhFoco(a) ? 0 : 1;
-      const fB = cartaoEhFoco(b) ? 0 : 1;
-      if (fA !== fB) return fA - fB;
+      if (a.eh_padrao_usuario !== b.eh_padrao_usuario) {
+        return a.eh_padrao_usuario ? -1 : 1;
+      }
+      const rank = (ct: CartaoAtivoDetalhado): number => {
+        if (usuarioId > 0 && ct.usuario_id === usuarioId) return 0;
+        if (!ct.usuario_id) return 1;
+        return 2;
+      };
+      const rDiff = rank(a) - rank(b);
+      if (rDiff !== 0) return rDiff;
       return a.nome.localeCompare(b.nome, "pt-BR");
     });
 
+  const cartaoPadrao =
+    cartoesAtivos.find((c) => c.eh_padrao_usuario) ?? cartoesAtivos[0] ?? null;
+
   const usoLimiteCartoes = calcularUsoLimiteCartoesNoBanco(banco, competencia);
 
-  const mapaCartoes = new Map(
-    banco.cartoes_credito.map((c) => [c.sync_uuid, c]),
-  );
   const mapaCompras = new Map(
     banco.compras_cartao.map((c) => [c.sync_uuid, c]),
   );
@@ -673,6 +982,7 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
         descricao: compra?.descricao ?? "Compra",
         data_compra: compra?.data_compra ?? `${competencia}-01`,
         cartao_nome: cartao?.nome ?? "Cartão",
+        pode_operar: usuarioPodeOperar(cartao?.usuario_id, usuarioId),
       };
     })
     .sort((a, b) => {
@@ -685,8 +995,11 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
     });
 
   return {
+    usuarioSyncId: usuarioId,
     contaPadrao,
+    cartaoPadrao,
     ehPadraoGlobal,
+    resumoContaPadrao,
     lancamentos,
     transferencias,
     diarias,
@@ -714,12 +1027,12 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
       saldo_real_acumulado,
     },
     resumo: {
-      rec_pago: round2(resumo.rec_pago),
-      rec_agendado: round2(resumo.rec_agendado),
-      rec_pendente: round2(resumo.rec_pendente),
-      desp_pago: round2(resumo.desp_pago),
-      desp_agendado: round2(resumo.desp_agendado),
-      desp_pendente: round2(resumo.desp_pendente),
+      rec_pago: resumoContaPadrao.rec_pago,
+      rec_agendado: resumoContaPadrao.rec_agendado,
+      rec_pendente: resumoContaPadrao.rec_pendente,
+      desp_pago: resumoContaPadrao.desp_pago,
+      desp_agendado: resumoContaPadrao.desp_agendado,
+      desp_pendente: resumoContaPadrao.desp_pendente,
     },
     chequeEspecial: {
       limite: round2(limiteCheque),
@@ -736,14 +1049,21 @@ export async function getExtratoConta(
   contaSyncUuid: string,
   competencia: string,
 ): Promise<ExtratoConta | null> {
-  const banco = await lerBanco();
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
   const conta = banco.contas_bancarias.find(
     (c) => c.sync_uuid === contaSyncUuid && !c.excluido_em,
   );
   if (!conta) return null;
 
+  const podeOperarConta = usuarioPodeOperar(conta.usuario_id, usuarioId);
   const contaPadraoGlobal = encontrarContaPadraoGlobal(banco);
   const ehPadraoGlobal = contaPadraoGlobal?.sync_uuid === conta.sync_uuid;
+  const mapaCartoes = new Map(
+    banco.cartoes_credito.map((c) => [c.sync_uuid, c]),
+  );
 
   const saldoAnterior = calcularSaldoAnteriorConta(
     banco,
@@ -752,7 +1072,7 @@ export async function getExtratoConta(
     ehPadraoGlobal,
   );
 
-  const movimentos = banco.lancamentos
+  const movimentos: LancamentoDetalhado[] = banco.lancamentos
     .filter(
       (l) =>
         !l.excluido_em &&
@@ -763,6 +1083,20 @@ export async function getExtratoConta(
       const da = a.data_vencimento ?? (a.data_lancamento ?? "").slice(0, 10);
       const db = b.data_vencimento ?? (b.data_lancamento ?? "").slice(0, 10);
       return da.localeCompare(db);
+    })
+    .map((m) => {
+      const cartaoItem = m.cartao_sync_uuid
+        ? mapaCartoes.get(m.cartao_sync_uuid)
+        : undefined;
+      return {
+        ...m,
+        conta_nome: conta.nome,
+        conta_titular_nome: conta.titular_nome ?? null,
+        cartao_titular_nome: cartaoItem?.titular_nome ?? null,
+        pode_operar:
+          podeOperarConta &&
+          usuarioPodeOperar(cartaoItem?.usuario_id, usuarioId),
+      };
     });
 
   const totalDiarias = round2(
@@ -799,6 +1133,7 @@ export async function getExtratoConta(
 
   return {
     conta,
+    podeOperarConta,
     movimentos,
     totalDiarias,
     saldoAnterior,
@@ -834,6 +1169,18 @@ export async function salvarLancamento(params: {
     throw new Error("Informe descrição e valor válidos.");
   }
 
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
+  const contaAlvoUuid =
+    params.conta_sync_uuid ??
+    (await resolverContaEfetiva(banco, usuarioId)).conta?.sync_uuid ??
+    null;
+
+  // Blindagem v1.5.0: impede lançar em banco particular de outro usuário
+  verificarPermissaoContaNoBanco(banco, contaAlvoUuid, usuarioId);
+
   let totalRepeticoes = 1;
   if (params.frequencia === "PARCELADO") {
     totalRepeticoes = Math.max(2, Math.min(120, Math.round(params.qtd_meses)));
@@ -862,12 +1209,6 @@ export async function salvarLancamento(params: {
   const dataVencBase = (params.data_vencimento ?? "").trim() || hojeIso();
   const diaVenc = Number(dataVencBase.split("-")[2]);
   const agora = agoraIso();
-  const banco = await lerBanco();
-
-  const contaAlvoUuid =
-    params.conta_sync_uuid ??
-    (await resolverContaEfetiva(banco)).conta?.sync_uuid ??
-    null;
   const obsLimpa = (params.observacao ?? "").trim() || null;
 
   for (let i = 0; i < totalRepeticoes; i++) {
@@ -934,13 +1275,18 @@ export async function editarLancamento(params: {
     throw new Error("Informe descrição e valor válidos.");
   }
 
-  const banco = await lerBanco();
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
   const orig = banco.lancamentos.find(
     (l) => l.sync_uuid === params.sync_uuid && !l.excluido_em,
   );
   if (!orig) {
     throw new Error("Lançamento não encontrado.");
   }
+
+  verificarPermissaoLancamentoNoBanco(banco, orig, usuarioId);
 
   const estornadosMes = identificarLancamentosEstornados(
     banco.lancamentos.filter(
@@ -967,6 +1313,10 @@ export async function editarLancamento(params: {
           return podeEditarOuExcluirLancamento(l, estComp);
         })
       : [orig];
+
+  for (const item of alvos) {
+    verificarPermissaoLancamentoNoBanco(banco, item, usuarioId);
+  }
 
   const agora = agoraIso();
   const obsLimpa =
@@ -1019,13 +1369,18 @@ export async function excluirLancamento(
   syncUuid: string,
   escopo: "UNICO" | "FUTUROS",
 ): Promise<number> {
-  const banco = await lerBanco();
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
   const orig = banco.lancamentos.find(
     (l) => l.sync_uuid === syncUuid && !l.excluido_em,
   );
   if (!orig) {
     throw new Error("Lançamento não encontrado.");
   }
+
+  verificarPermissaoLancamentoNoBanco(banco, orig, usuarioId);
 
   const estornadosMes = identificarLancamentosEstornados(
     banco.lancamentos.filter(
@@ -1052,6 +1407,10 @@ export async function excluirLancamento(
           return podeEditarOuExcluirLancamento(l, estComp);
         })
       : [orig];
+
+  for (const item of alvos) {
+    verificarPermissaoLancamentoNoBanco(banco, item, usuarioId);
+  }
 
   const agora = agoraIso();
   let excluidos = 0;
@@ -1091,7 +1450,10 @@ export async function transferirEntreBancos(params: {
     throw new Error(`A competência ${comp} está fechada para lançamentos.`);
   }
 
-  const banco = await lerBanco();
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
   const origem = banco.contas_bancarias.find(
     (c) => c.sync_uuid === params.conta_origem_uuid && !c.excluido_em,
   );
@@ -1102,6 +1464,9 @@ export async function transferirEntreBancos(params: {
   if (!origem || !destino) {
     throw new Error("Uma das contas selecionadas não está ativa.");
   }
+
+  // Blindagem v1.5.0: impede retirar dinheiro de banco particular de outro usuário
+  verificarPermissaoContaNoBanco(banco, origem.sync_uuid, usuarioId);
 
   const transfUuid = gerarUuid();
   const agora = agoraIso();
@@ -1166,11 +1531,17 @@ export async function alterarStatusLancamento(params: {
   data_agendamento: string | null;
   data_vencimento: string | null;
 }): Promise<void> {
-  const banco = await lerBanco();
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
   const item = banco.lancamentos.find(
     (l) => l.sync_uuid === params.sync_uuid && !l.excluido_em,
   );
   if (!item) return;
+
+  verificarPermissaoLancamentoNoBanco(banco, item, usuarioId);
+
   if (item.eh_transferencia === 1) {
     throw new Error("Transferências entre bancos permanecem sempre como PAGO.");
   }
@@ -1199,7 +1570,10 @@ export async function estornarLancamento(
   syncUuid: string,
   escopo: "UNICO" | "FUTUROS",
 ): Promise<void> {
-  const banco = await lerBanco();
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
   const orig = banco.lancamentos.find(
     (l) => l.sync_uuid === syncUuid && !l.excluido_em,
   );
@@ -1222,6 +1596,17 @@ export async function estornarLancamento(
       (l) =>
         !l.excluido_em && l.transferencia_uuid === transfUuid && l.valor > 0,
     );
+
+    const pernaOrigem = par.find((p) => p.tipo === "DESPESA");
+    if (pernaOrigem) {
+      verificarPermissaoContaNoBanco(
+        banco,
+        pernaOrigem.conta_sync_uuid,
+        usuarioId,
+      );
+    } else {
+      verificarPermissaoLancamentoNoBanco(banco, orig, usuarioId);
+    }
 
     for (const item of par) {
       if (mesEstaFechado(item.competencia)) {
@@ -1255,6 +1640,8 @@ export async function estornarLancamento(
     return;
   }
 
+  verificarPermissaoLancamentoNoBanco(banco, orig, usuarioId);
+
   // Estorno normal (único ou futuros)
   const alvos =
     escopo === "FUTUROS" && orig.grupo_id
@@ -1266,6 +1653,10 @@ export async function estornarLancamento(
             l.valor > 0,
         )
       : [orig];
+
+  for (const item of alvos) {
+    verificarPermissaoLancamentoNoBanco(banco, item, usuarioId);
+  }
 
   for (const item of alvos) {
     if (mesEstaFechado(item.competencia)) continue;
@@ -1311,11 +1702,16 @@ export async function salvarDiaria(params: {
     throw new Error("Informe descrição e valor válidos.");
   }
 
-  const banco = await lerBanco();
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
   const contaUuid =
     params.conta_sync_uuid ??
-    (await resolverContaEfetiva(banco)).conta?.sync_uuid ??
+    (await resolverContaEfetiva(banco, usuarioId)).conta?.sync_uuid ??
     null;
+
+  verificarPermissaoContaNoBanco(banco, contaUuid, usuarioId);
 
   banco.despesas_diarias.push({
     sync_uuid: gerarUuid(),
@@ -1339,11 +1735,16 @@ export async function editarDiaria(params: {
   descricao: string;
   valor: number;
 }): Promise<string> {
-  const banco = await lerBanco();
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
   const item = banco.despesas_diarias.find(
     (d) => d.sync_uuid === params.sync_uuid,
   );
   if (!item) throw new Error("Gasto diário não encontrado.");
+
+  verificarPermissaoContaNoBanco(banco, item.conta_sync_uuid, usuarioId);
 
   const compNova = params.data_gasto.slice(0, 7);
   if (mesEstaFechado(item.competencia) || mesEstaFechado(compNova)) {
@@ -1362,9 +1763,14 @@ export async function editarDiaria(params: {
 }
 
 export async function excluirDiaria(syncUuid: string): Promise<void> {
-  const banco = await lerBanco();
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
   const item = banco.despesas_diarias.find((d) => d.sync_uuid === syncUuid);
   if (!item || mesEstaFechado(item.competencia)) return;
+
+  verificarPermissaoContaNoBanco(banco, item.conta_sync_uuid, usuarioId);
 
   const agora = agoraIso();
   item.excluido_em = agora;
@@ -1386,6 +1792,8 @@ export async function salvarContaBancaria(dados: {
   limite_cheque_especial: number;
   saldo_inicial?: number;
   eh_padrao?: number;
+  usuario_id?: number | null;
+  titular_nome?: string | null;
 }): Promise<void> {
   const nome = dados.nome.trim();
   if (!nome) throw new Error("Informe o nome do banco.");
@@ -1393,20 +1801,15 @@ export async function salvarContaBancaria(dados: {
   const agencia = (dados.agencia ?? "").trim();
   const contaCorrente = (dados.conta_corrente ?? "").trim();
 
-  const banco = await lerBanco();
+  const [banco, usuarioId, perfil] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+    getUsuarioSyncPerfil(),
+  ]);
+  const ehAdmin = perfil === "ADMIN";
   const agora = agoraIso();
   const lim = Math.max(0, round2(dados.limite_cheque_especial));
   const ehPadraoNovo = dados.eh_padrao === 1 ? 1 : 0;
-
-  if (ehPadraoNovo === 1) {
-    for (const c of banco.contas_bancarias) {
-      if (c.eh_padrao === 1 && c.sync_uuid !== dados.sync_uuid) {
-        c.eh_padrao = 0;
-        c.atualizado_em = agora;
-        c.pendente_sync = 1;
-      }
-    }
-  }
 
   if (dados.sync_uuid) {
     const idx = banco.contas_bancarias.findIndex(
@@ -1414,6 +1817,22 @@ export async function salvarContaBancaria(dados: {
     );
     if (idx >= 0) {
       const atual = banco.contas_bancarias[idx];
+      if (!ehAdmin && !usuarioPodeOperar(atual.usuario_id, usuarioId)) {
+        throw new Error(
+          `Acesso negado: o banco '${atual.nome}' é particular de ${atual.titular_nome || "outro usuário"}.`,
+        );
+      }
+
+      if (ehPadraoNovo === 1) {
+        for (const c of banco.contas_bancarias) {
+          if (c.eh_padrao === 1 && c.sync_uuid !== dados.sync_uuid) {
+            c.eh_padrao = 0;
+            c.atualizado_em = agora;
+            c.pendente_sync = 1;
+          }
+        }
+      }
+
       banco.contas_bancarias[idx] = {
         ...atual,
         nome,
@@ -1428,11 +1847,27 @@ export async function salvarContaBancaria(dados: {
           dados.eh_padrao !== undefined
             ? ehPadraoNovo
             : Number(atual.eh_padrao ?? 0),
+        usuario_id:
+          dados.usuario_id !== undefined ? dados.usuario_id : atual.usuario_id,
+        titular_nome:
+          dados.titular_nome !== undefined
+            ? dados.titular_nome
+            : atual.titular_nome,
         atualizado_em: agora,
         pendente_sync: 1,
       };
     }
   } else {
+    if (ehPadraoNovo === 1) {
+      for (const c of banco.contas_bancarias) {
+        if (c.eh_padrao === 1) {
+          c.eh_padrao = 0;
+          c.atualizado_em = agora;
+          c.pendente_sync = 1;
+        }
+      }
+    }
+
     const jaTemAtiva = banco.contas_bancarias.some((c) => !c.excluido_em);
     banco.contas_bancarias.push({
       sync_uuid: gerarUuid(),
@@ -1443,6 +1878,8 @@ export async function salvarContaBancaria(dados: {
       saldo_inicial:
         dados.saldo_inicial !== undefined ? round2(dados.saldo_inicial) : 0,
       eh_padrao: !jaTemAtiva ? 1 : ehPadraoNovo,
+      usuario_id: dados.usuario_id ?? null,
+      titular_nome: dados.titular_nome ?? null,
       excluido_em: null,
       atualizado_em: agora,
       pendente_sync: 1,
@@ -1453,9 +1890,19 @@ export async function salvarContaBancaria(dados: {
 }
 
 export async function excluirContaBancaria(syncUuid: string): Promise<void> {
-  const banco = await lerBanco();
+  const [banco, usuarioId, perfil] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+    getUsuarioSyncPerfil(),
+  ]);
   const item = banco.contas_bancarias.find((c) => c.sync_uuid === syncUuid);
   if (!item) return;
+
+  if (perfil !== "ADMIN" && !usuarioPodeOperar(item.usuario_id, usuarioId)) {
+    throw new Error(
+      `Acesso negado: o banco '${item.nome}' é particular de ${item.titular_nome || "outro usuário"}.`,
+    );
+  }
 
   if (item.eh_padrao === 1) {
     throw new Error(

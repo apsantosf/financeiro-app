@@ -18,7 +18,7 @@ import {
   View,
 } from "react-native";
 import { CampoDataBr } from "../components/CampoDataBr";
-import { Lancamento } from "../database/db";
+import { getUsuarioSyncPerfil } from "../database/db";
 import {
   competenciaHoje,
   deslocarCompetencia,
@@ -37,6 +37,7 @@ import {
   getOcultarEstornados,
   getResumoBancos,
   identificarLancamentosEstornados,
+  LancamentoDetalhado,
   podeEditarOuExcluirLancamento,
   salvarLancamento,
   setOcultarEstornados,
@@ -68,6 +69,7 @@ export default function TelaExtratoConta() {
   );
   const [extrato, setExtrato] = useState<ExtratoConta | null>(null);
   const [todasContas, setTodasContas] = useState<ContaComSaldo[]>([]);
+  const [perfilSync, setPerfilSync] = useState("");
   const [ocultarEstornados, setOcultarEstornadosState] = useState(false);
 
   // Modal Novo Lançamento na Conta
@@ -84,7 +86,9 @@ export default function TelaExtratoConta() {
   const [obsTxt, setObsTxt] = useState("");
 
   // Modal Editar Lançamento
-  const [itemEdicao, setItemEdicao] = useState<Lancamento | null>(null);
+  const [itemEdicao, setItemEdicao] = useState<LancamentoDetalhado | null>(
+    null,
+  );
   const [edTipo, setEdTipo] = useState<"RECEITA" | "DESPESA" | "APLICACAO">(
     "DESPESA",
   );
@@ -100,7 +104,9 @@ export default function TelaExtratoConta() {
   );
 
   // Modal Excluir Lançamento
-  const [itemExclusao, setItemExclusao] = useState<Lancamento | null>(null);
+  const [itemExclusao, setItemExclusao] = useState<LancamentoDetalhado | null>(
+    null,
+  );
   const [escopoExclusao, setEscopoExclusao] = useState<"UNICO" | "FUTUROS">(
     "UNICO",
   );
@@ -114,26 +120,40 @@ export default function TelaExtratoConta() {
   const [trObs, setTrObs] = useState("");
 
   // Modal Alterar Status
-  const [itemStatus, setItemStatus] = useState<Lancamento | null>(null);
+  const [itemStatus, setItemStatus] = useState<LancamentoDetalhado | null>(
+    null,
+  );
   const [stStatus, setStStatus] = useState<"PENDENTE" | "AGENDADO" | "PAGO">(
     "PAGO",
   );
 
   // Modal Estorno
-  const [itemEstorno, setItemEstorno] = useState<Lancamento | null>(null);
+  const [itemEstorno, setItemEstorno] = useState<LancamentoDetalhado | null>(
+    null,
+  );
 
   const fechado = mesEstaFechado(comp);
+  const podeEscrever = perfilSync !== "VISUALIZADOR";
+  const podeEditarGeral = !fechado && podeEscrever;
+  const podeEditarConta = podeEditarGeral && Boolean(extrato?.podeOperarConta);
+
+  const contasOperaveis = useMemo(
+    () => todasContas.filter((c) => c.pode_operar),
+    [todasContas],
+  );
 
   const carregar = useCallback(async () => {
     if (!contaUuid) return;
-    const [ext, resBancos, prefOcultar] = await Promise.all([
+    const [ext, resBancos, prefOcultar, perfil] = await Promise.all([
       getExtratoConta(contaUuid, comp),
       getResumoBancos(comp),
       getOcultarEstornados(),
+      getUsuarioSyncPerfil(),
     ]);
     setExtrato(ext);
     setTodasContas(resBancos.todasContas);
     setOcultarEstornadosState(prefOcultar);
+    setPerfilSync(perfil);
   }, [contaUuid, comp]);
 
   useFocusEffect(
@@ -148,6 +168,7 @@ export default function TelaExtratoConta() {
   }
 
   function abrirNovo() {
+    if (!podeEditarConta) return;
     setTipo("RECEITA");
     setStatus("PAGO");
     setDescricao("");
@@ -185,7 +206,8 @@ export default function TelaExtratoConta() {
     }
   }
 
-  function abrirEdicao(item: Lancamento) {
+  function abrirEdicao(item: LancamentoDetalhado) {
+    if (!podeEditarGeral || !item.pode_operar) return;
     setItemEdicao(item);
     setEdTipo(item.tipo);
     setEdStatus(item.status);
@@ -226,7 +248,8 @@ export default function TelaExtratoConta() {
     }
   }
 
-  function abrirExclusao(item: Lancamento) {
+  function abrirExclusao(item: LancamentoDetalhado) {
+    if (!podeEditarGeral || !item.pode_operar) return;
     setItemExclusao(item);
     setEscopoExclusao("UNICO");
   }
@@ -249,11 +272,21 @@ export default function TelaExtratoConta() {
   }
 
   function abrirTransferencia() {
-    if (todasContas.length < 2) return;
-    const dest =
-      todasContas.find((c) => c.sync_uuid !== contaUuid)?.sync_uuid ??
-      todasContas[0].sync_uuid;
-    setTrOrigemUuid(contaUuid);
+    if (
+      !podeEditarGeral ||
+      todasContas.length < 2 ||
+      contasOperaveis.length === 0
+    ) {
+      return;
+    }
+    const orig = extrato?.podeOperarConta
+      ? contaUuid
+      : contasOperaveis[0].sync_uuid;
+    const dest = !extrato?.podeOperarConta
+      ? contaUuid
+      : (todasContas.find((c) => c.sync_uuid !== orig)?.sync_uuid ??
+        todasContas[0].sync_uuid);
+    setTrOrigemUuid(orig);
     setTrDestinoUuid(dest);
     setTrValorTxt("");
     setTrDataTxt(isoParaBr(hojeIso()));
@@ -406,6 +439,24 @@ export default function TelaExtratoConta() {
         </View>
       ) : (
         <ScrollView contentContainerStyle={styles.scrollContent}>
+          {/* Aviso de conta particular de outro usuário ou perfil Visualizador */}
+          {!extrato.podeOperarConta ? (
+            <View style={styles.bannerBloqueio}>
+              <Text style={styles.bannerBloqueioText}>
+                🔒 Banco particular de{" "}
+                {extrato.conta.titular_nome || "outro usuário"} — somente
+                visualização (você pode transferir saldo para esta conta usando
+                um dos seus bancos).
+              </Text>
+            </View>
+          ) : !podeEscrever ? (
+            <View style={styles.bannerLeitura}>
+              <Text style={styles.bannerLeituraText}>
+                Perfil Visualizador — somente leitura.
+              </Text>
+            </View>
+          ) : null}
+
           {/* Resumo da Conta */}
           <View style={styles.resumoGrid}>
             <View style={styles.resumoBox}>
@@ -459,22 +510,30 @@ export default function TelaExtratoConta() {
           </View>
 
           {/* Ações */}
-          {!fechado ? (
+          {podeEditarGeral &&
+          (podeEditarConta ||
+            (todasContas.length >= 2 && contasOperaveis.length > 0)) ? (
             <View style={styles.actionRow}>
-              <Pressable
-                style={[styles.btnAction, { backgroundColor: "#198754" }]}
-                onPress={abrirNovo}
-                {...webTooltip("Registrar nova entrada, saída ou aplicação")}
-              >
-                <Text style={styles.btnActionText}>+ Novo Lançamento</Text>
-              </Pressable>
-              {todasContas.length >= 2 ? (
+              {podeEditarConta ? (
+                <Pressable
+                  style={[styles.btnAction, { backgroundColor: "#198754" }]}
+                  onPress={abrirNovo}
+                  {...webTooltip("Registrar nova entrada, saída ou aplicação")}
+                >
+                  <Text style={styles.btnActionText}>+ Novo Lançamento</Text>
+                </Pressable>
+              ) : null}
+              {todasContas.length >= 2 && contasOperaveis.length > 0 ? (
                 <Pressable
                   style={[styles.btnAction, { backgroundColor: "#0d6efd" }]}
                   onPress={abrirTransferencia}
                   {...webTooltip("Transferir saldo entre dois bancos")}
                 >
-                  <Text style={styles.btnActionText}>⇄ Transferir</Text>
+                  <Text style={styles.btnActionText}>
+                    {podeEditarConta
+                      ? "⇄ Transferir"
+                      : "⇄ Transferir para esta conta"}
+                  </Text>
                 </Pressable>
               ) : null}
             </View>
@@ -517,10 +576,15 @@ export default function TelaExtratoConta() {
                     transfEstornadas.has(m.transferencia_uuid)) ||
                     (!ehTransf && comunsEstornados.has(m.sync_uuid)));
                 const envolvidoEstorno = ehEstorno || jaEstornada;
+                const itemPodeOperar = podeEditarGeral && m.pode_operar;
                 const podeEditarExcluir =
-                  !fechado &&
+                  itemPodeOperar &&
                   !ehTransf &&
                   podeEditarOuExcluirLancamento(m, comunsEstornados);
+                const donoBloqueado =
+                  m.conta_titular_nome ||
+                  m.cartao_titular_nome ||
+                  "outro usuário";
                 const valSigned = m.tipo === "RECEITA" ? m.valor : -m.valor;
                 const cor = COR_BADGE[m.status] ?? COR_BADGE.PENDENTE;
                 const dataRef =
@@ -584,13 +648,22 @@ export default function TelaExtratoConta() {
                       <View style={styles.acoesRow}>
                         <Pressable
                           style={[styles.badge, { backgroundColor: cor.bg }]}
-                          disabled={fechado || ehTransf || envolvidoEstorno}
+                          disabled={
+                            !itemPodeOperar || ehTransf || envolvidoEstorno
+                          }
                           onPress={() => {
+                            if (
+                              !itemPodeOperar ||
+                              ehTransf ||
+                              envolvidoEstorno
+                            ) {
+                              return;
+                            }
                             setItemStatus(m);
                             setStStatus(m.status);
                           }}
                           {...webTooltip(
-                            !fechado && !ehTransf && !envolvidoEstorno
+                            itemPodeOperar && !ehTransf && !envolvidoEstorno
                               ? "Clique para alterar status (Pendente / Agendado / Pago)"
                               : undefined,
                           )}
@@ -621,7 +694,7 @@ export default function TelaExtratoConta() {
                               </Text>
                             </Pressable>
                           </>
-                        ) : !fechado && !envolvidoEstorno ? (
+                        ) : itemPodeOperar && !envolvidoEstorno ? (
                           <Pressable
                             style={styles.btnEstorno}
                             onPress={() => setItemEstorno(m)}
@@ -636,6 +709,19 @@ export default function TelaExtratoConta() {
                               ↩ Estornar
                             </Text>
                           </Pressable>
+                        ) : podeEditarGeral &&
+                          !m.pode_operar &&
+                          !envolvidoEstorno ? (
+                          <View
+                            style={styles.badgeBloqueado}
+                            {...webTooltip(
+                              `Particular de ${donoBloqueado} — somente visualização`,
+                            )}
+                          >
+                            <Text style={styles.badgeBloqueadoText}>
+                              🔒 {donoBloqueado}
+                            </Text>
+                          </View>
                         ) : null}
                       </View>
                     </View>
@@ -985,25 +1071,38 @@ export default function TelaExtratoConta() {
 
               <Text style={styles.label}>Origem (Saída)</Text>
               <View style={styles.chipRow}>
-                {todasContas.map((c) => (
-                  <Pressable
-                    key={`o-${c.sync_uuid}`}
-                    style={[
-                      styles.chip,
-                      trOrigemUuid === c.sync_uuid && styles.chipAzulAtivo,
-                    ]}
-                    onPress={() => setTrOrigemUuid(c.sync_uuid)}
-                  >
-                    <Text
+                {todasContas.map((c) => {
+                  const ativo = trOrigemUuid === c.sync_uuid;
+                  const bloqueado = !c.pode_operar;
+                  return (
+                    <Pressable
+                      key={`o-${c.sync_uuid}`}
+                      disabled={bloqueado}
                       style={[
-                        styles.chipText,
-                        trOrigemUuid === c.sync_uuid && styles.chipTextAtivo,
+                        styles.chip,
+                        ativo && styles.chipAzulAtivo,
+                        bloqueado && styles.chipDesabilitado,
                       ]}
+                      onPress={() => setTrOrigemUuid(c.sync_uuid)}
+                      {...webTooltip(
+                        bloqueado
+                          ? `Particular de ${c.titular_nome || "outro usuário"} — não pode ser origem`
+                          : undefined,
+                      )}
                     >
-                      {c.nome}
-                    </Text>
-                  </Pressable>
-                ))}
+                      <Text
+                        style={[
+                          styles.chipText,
+                          ativo && styles.chipTextAtivo,
+                          bloqueado && styles.chipTextDesabilitado,
+                        ]}
+                      >
+                        {bloqueado ? "🔒 " : ""}
+                        {c.nome}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
               </View>
 
               <Text style={styles.label}>Destino (Entrada)</Text>
@@ -1172,6 +1271,34 @@ const styles = StyleSheet.create({
   navTitle: { fontSize: 15, fontWeight: "700", color: "#111827" },
   hojeLink: { fontSize: 12, color: "#0d6efd", marginTop: 2 },
   scrollContent: { padding: 12, paddingBottom: 28 },
+  bannerBloqueio: {
+    backgroundColor: "#f8fafc",
+    borderWidth: 1,
+    borderColor: "#cbd5e1",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginBottom: 10,
+  },
+  bannerBloqueioText: {
+    fontSize: 12,
+    color: "#475569",
+    fontWeight: "600",
+  },
+  bannerLeitura: {
+    backgroundColor: "#cff4fc",
+    borderWidth: 1,
+    borderColor: "#9eeaf9",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginBottom: 10,
+  },
+  bannerLeituraText: {
+    fontSize: 12,
+    color: "#055160",
+    fontWeight: "700",
+  },
   resumoGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -1259,6 +1386,15 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: "#842029",
   },
+  badgeBloqueado: {
+    backgroundColor: "#f3f4f6",
+    borderWidth: 1,
+    borderColor: "#d1d5db",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 4,
+  },
+  badgeBloqueadoText: { fontSize: 10, fontWeight: "600", color: "#6b7280" },
   metaText: { fontSize: 11, color: "#6b7280", marginTop: 2 },
   metaEstorno: { color: "#9b4b52" },
   rowRight: { alignItems: "flex-end", maxWidth: "56%" },
@@ -1368,8 +1504,14 @@ const styles = StyleSheet.create({
   chipAtivo: { backgroundColor: "#198754", borderColor: "#198754" },
   chipAzulAtivo: { backgroundColor: "#0d6efd", borderColor: "#0d6efd" },
   chipVermelhoAtivo: { backgroundColor: "#dc3545", borderColor: "#dc3545" },
+  chipDesabilitado: {
+    backgroundColor: "#f3f4f6",
+    borderColor: "#e5e7eb",
+    opacity: 0.65,
+  },
   chipText: { fontSize: 12, color: "#374151", fontWeight: "600" },
   chipTextAtivo: { color: "#fff" },
+  chipTextDesabilitado: { color: "#9ca3af" },
   modalActions: {
     flexDirection: "row",
     justifyContent: "flex-end",

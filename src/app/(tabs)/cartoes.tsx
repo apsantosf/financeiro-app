@@ -13,9 +13,17 @@ import {
   View,
 } from "react-native";
 import { CampoDataBr } from "../../components/CampoDataBr";
-import { CartaoCredito, ContaBancaria } from "../../database/db";
+import {
+  CartaoCredito,
+  ContaBancaria,
+  getConfig,
+  getUsuarioSyncId,
+  getUsuarioSyncPerfil,
+  usuarioPodeOperar,
+} from "../../database/db";
 import {
   competenciaHoje,
+  dataLimiteFechamentoBr,
   deslocarCompetencia,
   hojeIso,
   mesEstaFechado,
@@ -31,6 +39,7 @@ import {
   UsoLimiteCartao,
 } from "../../services/cartaoService";
 import {
+  CartaoAtivoDetalhado,
   getDadosMes,
   getOcultarEstornados,
   identificarParcelasEstornadas,
@@ -51,13 +60,21 @@ import { avisar, brl, confirmar } from "../../utils/ui";
 
 export default function TelaCartoes() {
   const [comp, setComp] = useState(competenciaHoje());
-  const [cartoesAtivos, setCartoesAtivos] = useState<CartaoCredito[]>([]);
+  const [cartoesAtivos, setCartoesAtivos] = useState<CartaoAtivoDetalhado[]>(
+    [],
+  );
+  const [cartaoPadrao, setCartaoPadrao] = useState<CartaoAtivoDetalhado | null>(
+    null,
+  );
   const [usoLimites, setUsoLimites] = useState<Record<string, UsoLimiteCartao>>(
     {},
   );
   const [todosCartoes, setTodosCartoes] = useState<CartaoCredito[]>([]);
   const [contas, setContas] = useState<ContaBancaria[]>([]);
   const [parcelas, setParcelas] = useState<ParcelaDetalhada[]>([]);
+  const [usuarioSyncId, setUsuarioSyncId] = useState(0);
+  const [usuarioSyncNome, setUsuarioSyncNome] = useState("");
+  const [perfilSync, setPerfilSync] = useState("");
   const [ocultarEstornados, setOcultarEstornadosState] = useState(false);
 
   // Modal Nova Compra
@@ -81,29 +98,53 @@ export default function TelaCartoes() {
   const [cardVenc, setCardVenc] = useState("20");
   const [cardAtivo, setCardAtivo] = useState(1);
   const [cardContaUuid, setCardContaUuid] = useState("");
+  const [cardUsuarioId, setCardUsuarioId] = useState<number | null>(null);
+  const [cardTitularNome, setCardTitularNome] = useState<string | null>(null);
 
   const fechado = mesEstaFechado(comp);
+  const podeEscrever = perfilSync !== "VISUALIZADOR";
+  const ehAdmin = perfilSync === "ADMIN";
+  const podeEditar = !fechado && podeEscrever;
 
   const carregar = useCallback(async () => {
-    const [dadosMes, listaCompleta, listaContas, prefOcultar] =
-      await Promise.all([
-        getDadosMes(comp),
-        listarCartoes(),
-        listarContasBancarias(),
-        getOcultarEstornados(),
-      ]);
+    const [
+      dadosMes,
+      listaCompleta,
+      listaContas,
+      prefOcultar,
+      uid,
+      uNome,
+      perfil,
+    ] = await Promise.all([
+      getDadosMes(comp),
+      listarCartoes(),
+      listarContasBancarias(),
+      getOcultarEstornados(),
+      getUsuarioSyncId(),
+      getConfig("sync_usuario_nome", ""),
+      getUsuarioSyncPerfil(),
+    ]);
     setCartoesAtivos(dadosMes.cartoesAtivos);
+    setCartaoPadrao(dadosMes.cartaoPadrao);
     setUsoLimites(dadosMes.usoLimiteCartoes);
     setParcelas(dadosMes.parcelasCartao);
     setTodosCartoes(listaCompleta);
     setContas(listaContas);
     setOcultarEstornadosState(prefOcultar);
+    setUsuarioSyncId(uid);
+    setUsuarioSyncNome(uNome);
+    setPerfilSync(perfil);
   }, [comp]);
 
   useFocusEffect(
     useCallback(() => {
       carregar();
     }, [carregar]),
+  );
+
+  const cartoesOperaveis = useMemo(
+    () => cartoesAtivos.filter((c) => c.pode_operar),
+    [cartoesAtivos],
   );
 
   async function handleAlternarOcultarEstornados(valor: boolean) {
@@ -117,14 +158,20 @@ export default function TelaCartoes() {
   };
 
   function abrirNovaCompra() {
-    if (cartoesAtivos.length === 0) {
+    if (!podeEditar) return;
+    if (cartoesOperaveis.length === 0) {
       avisar(
-        "Sem cartões",
-        'Cadastre um cartão em "Gerenciar Cartões" primeiro.',
+        "Sem cartões liberados",
+        cartoesAtivos.length === 0
+          ? 'Cadastre um cartão em "Gerenciar Cartões" primeiro.'
+          : "Nenhum cartão disponível para lançamento com o seu usuário.",
       );
       return;
     }
-    setCompraCartaoUuid(cartoesAtivos[0].sync_uuid);
+    const cartaoInicial = cartaoPadrao?.pode_operar
+      ? cartaoPadrao.sync_uuid
+      : cartoesOperaveis[0].sync_uuid;
+    setCompraCartaoUuid(cartaoInicial);
     setCompraDesc("");
     setCompraData(isoParaBr(hojeIso()));
     setCompraValor("");
@@ -175,9 +222,15 @@ export default function TelaCartoes() {
     setCardVenc("20");
     setCardAtivo(1);
     setCardContaUuid("");
+    setCardUsuarioId(null);
+    setCardTitularNome(null);
   }
 
   function editarCartaoExistente(c: CartaoCredito) {
+    const podeEditarCard =
+      ehAdmin || usuarioPodeOperar(c.usuario_id, usuarioSyncId);
+    if (!podeEscrever || !podeEditarCard) return;
+
     setEditCartaoUuid(c.sync_uuid);
     setCardNome(c.nome);
     setCardLimite(numeroParaMoedaInput(c.limite));
@@ -185,6 +238,8 @@ export default function TelaCartoes() {
     setCardVenc(String(c.dia_vencimento));
     setCardAtivo(c.ativo);
     setCardContaUuid(c.conta_sync_uuid ?? "");
+    setCardUsuarioId(c.usuario_id ?? null);
+    setCardTitularNome(c.titular_nome ?? null);
   }
 
   async function handleSalvarCartao() {
@@ -197,6 +252,8 @@ export default function TelaCartoes() {
         dia_vencimento: Number(cardVenc) || 20,
         ativo: cardAtivo,
         conta_sync_uuid: cardContaUuid || null,
+        usuario_id: cardUsuarioId,
+        titular_nome: cardTitularNome,
       });
       limparFormCartao();
       await carregar();
@@ -205,19 +262,28 @@ export default function TelaCartoes() {
     }
   }
 
-  async function handleConciliar(parcelaUuid: string) {
-    if (fechado) return;
-    await alternarConciliacaoParcela(parcelaUuid);
-    await carregar();
+  async function handleConciliar(parcela: ParcelaDetalhada) {
+    if (!podeEditar || !parcela.pode_operar) return;
+    try {
+      await alternarConciliacaoParcela(parcela.sync_uuid);
+      await carregar();
+    } catch (e: any) {
+      avisar("Erro", e?.message || "Não foi possível conciliar a parcela.");
+    }
   }
 
   function handleEstornar(p: ParcelaDetalhada) {
+    if (!podeEditar || !p.pode_operar) return;
     confirmar(
       "Estornar compra",
       `Estornar "${p.descricao}" (parcela atual e futuras a partir de ${tituloCompetencia(comp)})?`,
       async () => {
-        await estornarCompraCartao(p.compra_sync_uuid, comp);
-        await carregar();
+        try {
+          await estornarCompraCartao(p.compra_sync_uuid, comp);
+          await carregar();
+        } catch (e: any) {
+          avisar("Erro", e?.message || "Não foi possível estornar a compra.");
+        }
       },
     );
   }
@@ -232,7 +298,26 @@ export default function TelaCartoes() {
         >
           <Text style={styles.navBtnText}>«</Text>
         </Pressable>
-        <Text style={styles.navTitle}>{tituloCompetencia(comp)}</Text>
+        <View style={styles.navCenter}>
+          <Text style={styles.navTitle}>{tituloCompetencia(comp)}</Text>
+          <View style={styles.navSubRow}>
+            {cartaoPadrao ? (
+              <View style={styles.badgePadraoTopo}>
+                <Text style={styles.badgePadraoTopoText}>
+                  💳 Seu padrão: {cartaoPadrao.nome}
+                </Text>
+              </View>
+            ) : null}
+            {comp !== competenciaHoje() ? (
+              <Pressable
+                onPress={() => setComp(competenciaHoje())}
+                {...webTooltip("Voltar para o mês atual")}
+              >
+                <Text style={styles.hojeLink}>Hoje</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
         <Pressable
           style={styles.navBtn}
           onPress={() => setComp(deslocarCompetencia(comp, 1))}
@@ -243,29 +328,45 @@ export default function TelaCartoes() {
       </View>
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        <View style={styles.topActions}>
-          {!fechado ? (
+        {fechado ? (
+          <View style={styles.badgeFechado}>
+            <Text style={styles.badgeFechadoText}>
+              Mês Fechado (após {dataLimiteFechamentoBr(comp)})
+            </Text>
+          </View>
+        ) : !podeEscrever ? (
+          <View style={styles.badgeSomenteLeitura}>
+            <Text style={styles.badgeSomenteLeituraText}>
+              Somente Leitura (Visualizador)
+            </Text>
+          </View>
+        ) : null}
+
+        {podeEscrever ? (
+          <View style={styles.topActions}>
+            {podeEditar && cartoesOperaveis.length > 0 ? (
+              <Pressable
+                style={styles.btnVerde}
+                onPress={abrirNovaCompra}
+                {...webTooltip(
+                  "Lançar nova compra à vista ou parcelada no cartão",
+                )}
+              >
+                <Text style={styles.btnVerdeText}>+ Nova Compra</Text>
+              </Pressable>
+            ) : null}
             <Pressable
-              style={styles.btnVerde}
-              onPress={abrirNovaCompra}
-              {...webTooltip(
-                "Lançar nova compra à vista ou parcelada no cartão",
-              )}
+              style={styles.btnOutline}
+              onPress={() => {
+                limparFormCartao();
+                setModalGerenciar(true);
+              }}
+              {...webTooltip("Cadastrar ou editar cartões, limites e bancos")}
             >
-              <Text style={styles.btnVerdeText}>+ Nova Compra</Text>
+              <Text style={styles.btnOutlineText}>Gerenciar Cartões</Text>
             </Pressable>
-          ) : null}
-          <Pressable
-            style={styles.btnOutline}
-            onPress={() => {
-              limparFormCartao();
-              setModalGerenciar(true);
-            }}
-            {...webTooltip("Cadastrar ou editar cartões, limites e bancos")}
-          >
-            <Text style={styles.btnOutlineText}>Gerenciar Cartões</Text>
-          </Pressable>
-        </View>
+          </View>
+        ) : null}
 
         {/* Legenda compacta + Switch Ocultar Estornados */}
         <View style={styles.barraLegenda}>
@@ -305,6 +406,7 @@ export default function TelaCartoes() {
               (acc, p) => acc + p.valor_parcela,
               0,
             );
+            const cardPodeOperar = podeEditar && card.pode_operar;
 
             const itensVisiveis = ocultarEstornados
               ? itens.filter(
@@ -328,11 +430,39 @@ export default function TelaCartoes() {
               <View key={card.sync_uuid} style={styles.card}>
                 <View style={styles.cardHeaderDark}>
                   <View style={{ flex: 1, paddingRight: 8 }}>
-                    <Text style={styles.cardTitleWhite}>{card.nome}</Text>
+                    <View style={styles.cardTitleRow}>
+                      <Text style={styles.cardTitleWhite}>{card.nome}</Text>
+                      {card.eh_padrao_usuario ? (
+                        <View style={styles.badgePadraoCard}>
+                          <Text style={styles.badgePadraoCardText}>
+                            Seu padrão
+                          </Text>
+                        </View>
+                      ) : null}
+                      {!card.pode_operar ? (
+                        <View
+                          style={styles.badgeBloqDark}
+                          {...webTooltip(
+                            `Cartão particular de ${card.titular_nome || "outro usuário"} — somente visualização`,
+                          )}
+                        >
+                          <Text style={styles.badgeBloqDarkText}>
+                            🔒 {card.titular_nome || "Particular"}
+                          </Text>
+                        </View>
+                      ) : card.titular_nome ? (
+                        <View style={styles.badgeTitularDark}>
+                          <Text style={styles.badgeTitularDarkText}>
+                            {card.titular_nome}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
                     <Text style={styles.cardSubWhite}>
                       Fech. dia {card.dia_fechamento} • Venc. dia{" "}
                       {card.dia_vencimento} • Banco:{" "}
-                      {nomeBancoPorUuid(card.conta_sync_uuid)}
+                      {card.conta_nome ||
+                        nomeBancoPorUuid(card.conta_sync_uuid)}
                     </Text>
                   </View>
                   <View
@@ -395,7 +525,7 @@ export default function TelaCartoes() {
                       !ehEstorno && estornadasSet.has(p.sync_uuid);
                     const envolvidoEstorno = ehEstorno || jaEstornada;
 
-                    const tipConc = !fechado
+                    const tipConc = cardPodeOperar
                       ? p.conciliado
                         ? "Lançado na fatura — clique para marcar como Não Lançado (NL)"
                         : "Não Lançado na fatura — clique para marcar como Lançado (L)"
@@ -474,7 +604,8 @@ export default function TelaCartoes() {
                                     ? styles.badgeVerde
                                     : styles.badgeAmarelo,
                                 ]}
-                                onPress={() => handleConciliar(p.sync_uuid)}
+                                disabled={!cardPodeOperar}
+                                onPress={() => handleConciliar(p)}
                                 accessibilityLabel={tipConc}
                                 {...webTooltip(tipConc)}
                               >
@@ -490,7 +621,7 @@ export default function TelaCartoes() {
                                 </Text>
                               </Pressable>
 
-                              {!fechado && !envolvidoEstorno ? (
+                              {cardPodeOperar && !envolvidoEstorno ? (
                                 <Pressable
                                   style={styles.btnEstorno}
                                   onPress={() => handleEstornar(p)}
@@ -524,26 +655,42 @@ export default function TelaCartoes() {
 
               <Text style={styles.label}>Cartão</Text>
               <View style={styles.chipRow}>
-                {cartoesAtivos.map((c) => (
-                  <Pressable
-                    key={c.sync_uuid}
-                    style={[
-                      styles.chip,
-                      compraCartaoUuid === c.sync_uuid && styles.chipAtivo,
-                    ]}
-                    onPress={() => setCompraCartaoUuid(c.sync_uuid)}
-                  >
-                    <Text
+                {cartoesAtivos.map((c) => {
+                  const ativo = compraCartaoUuid === c.sync_uuid;
+                  const bloqueado = !c.pode_operar;
+                  return (
+                    <Pressable
+                      key={c.sync_uuid}
+                      disabled={bloqueado}
                       style={[
-                        styles.chipText,
-                        compraCartaoUuid === c.sync_uuid &&
-                          styles.chipTextAtivo,
+                        styles.chip,
+                        ativo && styles.chipAtivo,
+                        bloqueado && styles.chipDesabilitado,
                       ]}
+                      onPress={() => setCompraCartaoUuid(c.sync_uuid)}
+                      {...webTooltip(
+                        bloqueado
+                          ? `Particular de ${c.titular_nome || "outro usuário"} — bloqueado para lançamento`
+                          : undefined,
+                      )}
                     >
-                      {c.nome} ({nomeBancoPorUuid(c.conta_sync_uuid)})
-                    </Text>
-                  </Pressable>
-                ))}
+                      <Text
+                        style={[
+                          styles.chipText,
+                          ativo && styles.chipTextAtivo,
+                          bloqueado && styles.chipTextDesabilitado,
+                        ]}
+                      >
+                        {bloqueado ? "🔒 " : ""}
+                        {c.nome} (
+                        {c.conta_nome || nomeBancoPorUuid(c.conta_sync_uuid)})
+                        {!bloqueado && c.eh_padrao_usuario
+                          ? " [Seu padrão]"
+                          : ""}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
               </View>
 
               <Text style={styles.label}>Descrição</Text>
@@ -699,26 +846,91 @@ export default function TelaCartoes() {
                     Padrão
                   </Text>
                 </Pressable>
-                {contas.map((ct) => (
-                  <Pressable
-                    key={ct.sync_uuid}
-                    style={[
-                      styles.chip,
-                      cardContaUuid === ct.sync_uuid && styles.chipAtivo,
-                    ]}
-                    onPress={() => setCardContaUuid(ct.sync_uuid)}
-                  >
-                    <Text
+                {contas.map((ct) => {
+                  const bloqueado =
+                    !ehAdmin &&
+                    !usuarioPodeOperar(ct.usuario_id, usuarioSyncId);
+                  return (
+                    <Pressable
+                      key={ct.sync_uuid}
+                      disabled={bloqueado}
                       style={[
-                        styles.chipText,
-                        cardContaUuid === ct.sync_uuid && styles.chipTextAtivo,
+                        styles.chip,
+                        cardContaUuid === ct.sync_uuid && styles.chipAtivo,
+                        bloqueado && styles.chipDesabilitado,
                       ]}
+                      onPress={() => setCardContaUuid(ct.sync_uuid)}
                     >
-                      {ct.nome}
-                    </Text>
-                  </Pressable>
-                ))}
+                      <Text
+                        style={[
+                          styles.chipText,
+                          cardContaUuid === ct.sync_uuid &&
+                            styles.chipTextAtivo,
+                          bloqueado && styles.chipTextDesabilitado,
+                        ]}
+                      >
+                        {bloqueado ? "🔒 " : ""}
+                        {ct.nome}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
               </View>
+
+              {usuarioSyncId > 0 ? (
+                <>
+                  <Text style={styles.label}>Titularidade do Cartão</Text>
+                  <View style={styles.chipRow}>
+                    <Pressable
+                      style={[
+                        styles.chip,
+                        cardUsuarioId === null && styles.chipAzulAtivo,
+                      ]}
+                      onPress={() => {
+                        setCardUsuarioId(null);
+                        setCardTitularNome(null);
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.chipText,
+                          cardUsuarioId === null && styles.chipTextAtivo,
+                        ]}
+                      >
+                        Compartilhado / Empresa
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      style={[
+                        styles.chip,
+                        cardUsuarioId === usuarioSyncId && styles.chipAzulAtivo,
+                      ]}
+                      onPress={() => {
+                        setCardUsuarioId(usuarioSyncId);
+                        setCardTitularNome(usuarioSyncNome || "Meu particular");
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.chipText,
+                          cardUsuarioId === usuarioSyncId &&
+                            styles.chipTextAtivo,
+                        ]}
+                      >
+                        Particular ({usuarioSyncNome || "Meu"})
+                      </Text>
+                    </Pressable>
+                    {cardUsuarioId !== null &&
+                    cardUsuarioId !== usuarioSyncId ? (
+                      <View style={[styles.chip, styles.chipAzulAtivo]}>
+                        <Text style={[styles.chipText, styles.chipTextAtivo]}>
+                          Particular ({cardTitularNome || `#${cardUsuarioId}`})
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                </>
+              ) : null}
 
               <View style={styles.row3}>
                 <View style={{ flex: 1.6 }}>
@@ -801,23 +1013,41 @@ export default function TelaCartoes() {
               <Text style={styles.label}>
                 Cartões Cadastrados ({todosCartoes.length})
               </Text>
-              {todosCartoes.map((c) => (
-                <View key={c.sync_uuid} style={styles.cardListItem}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.itemDesc}>
-                      {c.nome} {!c.ativo ? "(Inativo)" : ""}
-                    </Text>
-                    <Text style={styles.itemMeta}>
-                      Banco: {nomeBancoPorUuid(c.conta_sync_uuid)} • Limite{" "}
-                      {brl(c.limite)} • Fech. {c.dia_fechamento} • Venc.{" "}
-                      {c.dia_vencimento}
-                    </Text>
+              {todosCartoes.map((c) => {
+                const podeEditarCard =
+                  ehAdmin || usuarioPodeOperar(c.usuario_id, usuarioSyncId);
+                return (
+                  <View key={c.sync_uuid} style={styles.cardListItem}>
+                    <View style={{ flex: 1, paddingRight: 8 }}>
+                      <Text style={styles.itemDesc}>
+                        {c.nome} {!c.ativo ? "(Inativo)" : ""}
+                      </Text>
+                      <Text style={styles.itemMeta}>
+                        Banco: {nomeBancoPorUuid(c.conta_sync_uuid)} • Limite{" "}
+                        {brl(c.limite)} • Fech. {c.dia_fechamento} • Venc.{" "}
+                        {c.dia_vencimento}
+                      </Text>
+                      <Text style={styles.itemMeta}>
+                        Titular:{" "}
+                        {c.usuario_id
+                          ? c.titular_nome || `Usuário #${c.usuario_id}`
+                          : "Compartilhado / Empresa"}
+                      </Text>
+                    </View>
+                    {podeEditarCard ? (
+                      <Pressable onPress={() => editarCartaoExistente(c)}>
+                        <Text style={styles.linkEdit}>Editar</Text>
+                      </Pressable>
+                    ) : (
+                      <View style={styles.badgeBloqueado}>
+                        <Text style={styles.badgeBloqueadoText}>
+                          🔒 {c.titular_nome || "Particular"}
+                        </Text>
+                      </View>
+                    )}
                   </View>
-                  <Pressable onPress={() => editarCartaoExistente(c)}>
-                    <Text style={styles.linkEdit}>Editar</Text>
-                  </Pressable>
-                </View>
-              ))}
+                );
+              })}
 
               <View style={styles.modalActions}>
                 <Pressable
@@ -854,8 +1084,53 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   navBtnText: { fontSize: 16, fontWeight: "700", color: "#374151" },
-  navTitle: { fontSize: 16, fontWeight: "700", color: "#111827" },
+  navCenter: { alignItems: "center", flex: 1, paddingHorizontal: 6 },
+  navTitle: { fontSize: 15, fontWeight: "700", color: "#111827" },
+  navSubRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    marginTop: 3,
+    flexWrap: "wrap",
+  },
+  badgePadraoTopo: {
+    backgroundColor: "#fff8db",
+    borderWidth: 1,
+    borderColor: "#f0d57a",
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+    borderRadius: 99,
+  },
+  badgePadraoTopoText: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: "#664d03",
+  },
+  hojeLink: { fontSize: 12, color: "#0d6efd", fontWeight: "600" },
   scrollContent: { padding: 12, paddingBottom: 28 },
+  badgeFechado: {
+    backgroundColor: "#6c757d",
+    paddingVertical: 8,
+    borderRadius: 8,
+    alignItems: "center",
+    marginBottom: 8,
+  },
+  badgeFechadoText: { color: "#fff", fontSize: 13, fontWeight: "600" },
+  badgeSomenteLeitura: {
+    backgroundColor: "#cff4fc",
+    borderWidth: 1,
+    borderColor: "#9eeaf9",
+    paddingVertical: 8,
+    borderRadius: 8,
+    alignItems: "center",
+    marginBottom: 8,
+  },
+  badgeSomenteLeituraText: {
+    color: "#055160",
+    fontSize: 13,
+    fontWeight: "700",
+  },
   topActions: { flexDirection: "row", gap: 8, marginBottom: 8 },
   btnVerde: {
     flex: 1,
@@ -916,7 +1191,34 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     alignItems: "center",
   },
+  cardTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 5,
+  },
   cardTitleWhite: { color: "#fff", fontWeight: "700", fontSize: 14 },
+  badgePadraoCard: {
+    backgroundColor: "#ffc107",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 99,
+  },
+  badgePadraoCardText: { color: "#111827", fontSize: 10, fontWeight: "700" },
+  badgeBloqDark: {
+    backgroundColor: "#4b5563",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 4,
+  },
+  badgeBloqDarkText: { color: "#f9fafb", fontSize: 10, fontWeight: "600" },
+  badgeTitularDark: {
+    backgroundColor: "#0dcaf0",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 4,
+  },
+  badgeTitularDarkText: { color: "#111827", fontSize: 10, fontWeight: "700" },
   cardSubWhite: { color: "#9ca3af", fontSize: 11, marginTop: 2 },
   totalBadge: {
     backgroundColor: "#fff",
@@ -991,6 +1293,15 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: "#842029",
   },
+  badgeBloqueado: {
+    backgroundColor: "#f3f4f6",
+    borderWidth: 1,
+    borderColor: "#d1d5db",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 4,
+  },
+  badgeBloqueadoText: { fontSize: 10, fontWeight: "600", color: "#6b7280" },
   itemMeta: { fontSize: 11, color: "#6b7280", marginTop: 2 },
   metaEstorno: { color: "#9b4b52" },
   rightCol: { alignItems: "flex-end" },
@@ -1080,8 +1391,14 @@ const styles = StyleSheet.create({
   },
   chipAtivo: { backgroundColor: "#198754", borderColor: "#198754" },
   chipAzulAtivo: { backgroundColor: "#0d6efd", borderColor: "#0d6efd" },
+  chipDesabilitado: {
+    backgroundColor: "#f3f4f6",
+    borderColor: "#e5e7eb",
+    opacity: 0.65,
+  },
   chipText: { fontSize: 12, color: "#374151", fontWeight: "600" },
   chipTextAtivo: { color: "#fff" },
+  chipTextDesabilitado: { color: "#9ca3af" },
   hint: { fontSize: 11, color: "#6b7280", marginTop: 8 },
   modalActions: {
     flexDirection: "row",

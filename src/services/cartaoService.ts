@@ -5,9 +5,12 @@ import {
   BancoLocal,
   CartaoCredito,
   gerarUuid,
+  getUsuarioSyncId,
+  getUsuarioSyncPerfil,
   lerBanco,
   PeriodoDespesa,
   salvarBanco,
+  usuarioPodeOperar,
 } from "../database/db";
 import { deslocarCompetencia } from "./calendarioHelper";
 
@@ -18,6 +21,19 @@ export interface UsoLimiteCartao {
   usado: number;
   disponivel: number;
   percentual: number;
+}
+
+function verificarPermissaoCartao(
+  cartao: CartaoCredito | undefined,
+  usuarioId: number,
+): void {
+  if (!cartao) return;
+  if (!usuarioPodeOperar(cartao.usuario_id, usuarioId)) {
+    const dono = cartao.titular_nome || "outro usuário";
+    throw new Error(
+      `Acesso negado: o cartão '${cartao.nome}' é particular de ${dono}.`,
+    );
+  }
 }
 
 function getContaPadraoUuid(banco: BancoLocal): string | null {
@@ -214,11 +230,18 @@ export async function salvarCartao(dados: {
   dia_vencimento: number;
   ativo?: number;
   conta_sync_uuid?: string | null;
+  usuario_id?: number | null;
+  titular_nome?: string | null;
 }): Promise<void> {
   const nome = dados.nome.trim();
   if (!nome) throw new Error("Informe o nome do cartão.");
 
-  const banco = await lerBanco();
+  const [banco, usuarioId, perfil] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+    getUsuarioSyncPerfil(),
+  ]);
+  const ehAdmin = perfil === "ADMIN";
   const agora = agoraIso();
   const diaFech = Math.max(1, Math.min(31, Math.round(dados.dia_fechamento)));
   const diaVenc = Math.max(1, Math.min(31, Math.round(dados.dia_vencimento)));
@@ -229,6 +252,12 @@ export async function salvarCartao(dados: {
     );
     if (idx >= 0) {
       const anterior = banco.cartoes_credito[idx];
+      if (!ehAdmin && !usuarioPodeOperar(anterior.usuario_id, usuarioId)) {
+        throw new Error(
+          `Acesso negado: o cartão '${anterior.nome}' é particular de ${anterior.titular_nome || "outro usuário"}.`,
+        );
+      }
+
       const novaContaUuid =
         dados.conta_sync_uuid !== undefined
           ? dados.conta_sync_uuid || null
@@ -242,6 +271,14 @@ export async function salvarCartao(dados: {
         dia_vencimento: diaVenc,
         ativo: dados.ativo ?? 1,
         conta_sync_uuid: novaContaUuid,
+        usuario_id:
+          dados.usuario_id !== undefined
+            ? dados.usuario_id
+            : anterior.usuario_id,
+        titular_nome:
+          dados.titular_nome !== undefined
+            ? dados.titular_nome
+            : anterior.titular_nome,
         atualizado_em: agora,
         pendente_sync: 1,
       };
@@ -275,6 +312,8 @@ export async function salvarCartao(dados: {
       dia_vencimento: diaVenc,
       ativo: 1,
       conta_sync_uuid: dados.conta_sync_uuid || null,
+      usuario_id: dados.usuario_id ?? null,
+      titular_nome: dados.titular_nome ?? null,
       atualizado_em: agora,
       pendente_sync: 1,
     });
@@ -295,11 +334,17 @@ export async function registrarCompraCartao(params: {
   if (!descricao) throw new Error("Informe a descrição da compra.");
   if (params.valor_total <= 0) throw new Error("Informe um valor válido.");
 
-  const banco = await lerBanco();
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
   const cartao = banco.cartoes_credito.find(
     (c) => c.sync_uuid === params.cartao_sync_uuid && c.ativo === 1,
   );
   if (!cartao) throw new Error("Cartão não encontrado ou inativo.");
+
+  // Blindagem v1.5.0: impede lançar compra em cartão particular de outro usuário
+  verificarPermissaoCartao(cartao, usuarioId);
 
   const totalParcelas = Math.max(
     1,
@@ -372,11 +417,20 @@ export async function registrarCompraCartao(params: {
 export async function alternarConciliacaoParcela(
   parcelaSyncUuid: string,
 ): Promise<void> {
-  const banco = await lerBanco();
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
   const p = banco.parcelas_cartao.find(
     (item) => item.sync_uuid === parcelaSyncUuid,
   );
   if (!p) return;
+
+  const cartao = banco.cartoes_credito.find(
+    (c) => c.sync_uuid === p.cartao_sync_uuid,
+  );
+  verificarPermissaoCartao(cartao, usuarioId);
+
   p.conciliado = p.conciliado === 1 ? 0 : 1;
   p.atualizado_em = agoraIso();
   p.pendente_sync = 1;
@@ -387,11 +441,19 @@ export async function estornarCompraCartao(
   compraSyncUuid: string,
   compAtual: string,
 ): Promise<void> {
-  const banco = await lerBanco();
+  const [banco, usuarioId] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+  ]);
   const compra = banco.compras_cartao.find(
     (c) => c.sync_uuid === compraSyncUuid,
   );
   if (!compra || compra.valor_total <= 0) return;
+
+  const cartao = banco.cartoes_credito.find(
+    (c) => c.sync_uuid === compra.cartao_sync_uuid,
+  );
+  verificarPermissaoCartao(cartao, usuarioId);
 
   const parcelasAlvo = banco.parcelas_cartao
     .filter(

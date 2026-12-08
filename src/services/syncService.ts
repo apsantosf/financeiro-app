@@ -4,11 +4,12 @@ import {
   getConfig,
   lerBanco,
   normalizarPeriodo,
+  normalizarUsuarioId,
   salvarBanco,
   setConfig,
 } from "../database/db";
 
-const SYNC_SCHEMA_VERSION = "3";
+const SYNC_SCHEMA_VERSION = "4";
 
 export interface ResultadoVinculo {
   id: number;
@@ -21,6 +22,8 @@ export interface ResultadoSync {
   enviados: number;
   recebidos: number;
   pushBloqueado: boolean;
+  pushIgnoradosPermissao: number;
+  usuarioId: number;
   perfil: string;
   usuarioNome: string;
   servidorAgora: string;
@@ -65,6 +68,19 @@ const normConta = (c: any) => ({
   limite_cheque_especial: Number(c.limite_cheque_especial ?? 0),
   saldo_inicial: Number(c.saldo_inicial ?? 0),
   eh_padrao: Number(c.eh_padrao ?? 0),
+  usuario_id: normalizarUsuarioId(c.usuario_id),
+  titular_nome: c.titular_nome ? String(c.titular_nome) : null,
+});
+
+const normCartao = (ct: any) => ({
+  ...ct,
+  limite: Number(ct.limite ?? 0),
+  dia_fechamento: Number(ct.dia_fechamento ?? 10),
+  dia_vencimento: Number(ct.dia_vencimento ?? 20),
+  ativo: Number(ct.ativo ?? 1),
+  conta_sync_uuid: ct.conta_sync_uuid ?? null,
+  usuario_id: normalizarUsuarioId(ct.usuario_id),
+  titular_nome: ct.titular_nome ? String(ct.titular_nome) : null,
 });
 
 const normLanc = (l: any) => ({
@@ -85,6 +101,40 @@ const normDiaria = (d: any) => ({
   conta_sync_uuid: d.conta_sync_uuid ?? null,
   excluido_em: d.excluido_em ?? null,
 });
+
+async function aplicarMetadadosServidor(data: any): Promise<void> {
+  if (data.servidor_agora) {
+    await setConfig("ultimo_sync_utc", String(data.servidor_agora));
+  }
+  await setConfig("sync_schema_version", SYNC_SCHEMA_VERSION);
+  await setConfig("ultimo_sync", formatarDataHoraLocal());
+
+  if (data.usuario_id !== undefined && data.usuario_id !== null) {
+    await setConfig("sync_usuario_id", String(Number(data.usuario_id) || 0));
+  }
+  if (data.perfil) {
+    await setConfig("sync_usuario_perfil", String(data.perfil));
+  }
+  if (data.usuario_nome) {
+    await setConfig("sync_usuario_nome", String(data.usuario_nome));
+  }
+  if ("usuario_conta_padrao_sync_uuid" in data) {
+    await setConfig(
+      "sync_usuario_conta_padrao_uuid",
+      data.usuario_conta_padrao_sync_uuid
+        ? String(data.usuario_conta_padrao_sync_uuid)
+        : "",
+    );
+  }
+  if ("usuario_cartao_padrao_sync_uuid" in data) {
+    await setConfig(
+      "sync_usuario_cartao_padrao_uuid",
+      data.usuario_cartao_padrao_sync_uuid
+        ? String(data.usuario_cartao_padrao_sync_uuid)
+        : "",
+    );
+  }
+}
 
 export async function vincularDispositivo(params: {
   urlPc: string;
@@ -112,22 +162,28 @@ export async function vincularDispositivo(params: {
 
   await setConfig("pc_url", baseUrl);
   await setConfig("sync_token", data.token);
+  await setConfig("sync_usuario_id", String(Number(data.usuario?.id || 0)));
   await setConfig("sync_usuario_nome", data.usuario?.nome || "");
   await setConfig("sync_usuario_perfil", data.usuario?.perfil || "OPERADOR");
   await setConfig("ultimo_sync_utc", "");
   await setConfig("sync_schema_version", SYNC_SCHEMA_VERSION);
   await setConfig("ultimo_sync", "Vinculado (aguardando 1º sync)");
   await setConfig("sync_usuario_conta_padrao_uuid", "");
+  await setConfig("sync_usuario_cartao_padrao_uuid", "");
   await setConfig("conta_principal_local_uuid", "");
+  await setConfig("cartao_principal_local_uuid", "");
   return data.usuario as ResultadoVinculo;
 }
 
 export async function desvincularDispositivo(): Promise<void> {
   await setConfig("sync_token", "");
+  await setConfig("sync_usuario_id", "");
   await setConfig("sync_usuario_nome", "");
   await setConfig("sync_usuario_perfil", "");
   await setConfig("sync_usuario_conta_padrao_uuid", "");
+  await setConfig("sync_usuario_cartao_padrao_uuid", "");
   await setConfig("conta_principal_local_uuid", "");
+  await setConfig("cartao_principal_local_uuid", "");
   await setConfig("ultimo_sync_utc", "");
   await setConfig("ultimo_sync", "Nunca sincronizado");
 }
@@ -215,7 +271,11 @@ export async function sincronizarAgora(): Promise<ResultadoSync> {
     pull.contas_bancarias,
     normConta,
   );
-  recebidos += mesclarPorUuid(banco.cartoes_credito, pull.cartoes_credito);
+  recebidos += mesclarPorUuid(
+    banco.cartoes_credito,
+    pull.cartoes_credito,
+    normCartao,
+  );
   recebidos += mesclarPorUuid(banco.lancamentos, pull.lancamentos, normLanc);
   recebidos += mesclarPorUuid(
     banco.despesas_diarias,
@@ -226,16 +286,7 @@ export async function sincronizarAgora(): Promise<ResultadoSync> {
   recebidos += mesclarPorUuid(banco.parcelas_cartao, pull.parcelas_cartao);
 
   await salvarBanco(banco);
-
-  if (data.servidor_agora) {
-    await setConfig("ultimo_sync_utc", String(data.servidor_agora));
-  }
-  await setConfig("sync_schema_version", SYNC_SCHEMA_VERSION);
-  await setConfig("ultimo_sync", formatarDataHoraLocal());
-  if (data.perfil) await setConfig("sync_usuario_perfil", String(data.perfil));
-  if (data.usuario_nome) {
-    await setConfig("sync_usuario_nome", String(data.usuario_nome));
-  }
+  await aplicarMetadadosServidor(data);
 
   const stats = data.stats_push || {};
   const enviados = Object.values(stats).reduce(
@@ -247,6 +298,8 @@ export async function sincronizarAgora(): Promise<ResultadoSync> {
     enviados,
     recebidos,
     pushBloqueado: Boolean(data.push_bloqueado),
+    pushIgnoradosPermissao: Number(data.push_ignorados_permissao || 0),
+    usuarioId: Number(data.usuario_id || 0),
     perfil: String(data.perfil || ""),
     usuarioNome: String(data.usuario_nome || ""),
     servidorAgora: String(data.servidor_agora || ""),
@@ -312,7 +365,11 @@ export async function restaurarDoPc(): Promise<ResultadoSync> {
     pull.contas_bancarias,
     normConta,
   );
-  recebidos += mesclarPorUuid(bancoLimpo.cartoes_credito, pull.cartoes_credito);
+  recebidos += mesclarPorUuid(
+    bancoLimpo.cartoes_credito,
+    pull.cartoes_credito,
+    normCartao,
+  );
   recebidos += mesclarPorUuid(
     bancoLimpo.lancamentos,
     pull.lancamentos,
@@ -327,21 +384,14 @@ export async function restaurarDoPc(): Promise<ResultadoSync> {
   recebidos += mesclarPorUuid(bancoLimpo.parcelas_cartao, pull.parcelas_cartao);
 
   await salvarBanco(bancoLimpo);
-
-  if (data.servidor_agora) {
-    await setConfig("ultimo_sync_utc", String(data.servidor_agora));
-  }
-  await setConfig("sync_schema_version", SYNC_SCHEMA_VERSION);
-  await setConfig("ultimo_sync", formatarDataHoraLocal());
-  if (data.perfil) await setConfig("sync_usuario_perfil", String(data.perfil));
-  if (data.usuario_nome) {
-    await setConfig("sync_usuario_nome", String(data.usuario_nome));
-  }
+  await aplicarMetadadosServidor(data);
 
   return {
     enviados: 0,
     recebidos,
     pushBloqueado: Boolean(data.push_bloqueado),
+    pushIgnoradosPermissao: Number(data.push_ignorados_permissao || 0),
+    usuarioId: Number(data.usuario_id || 0),
     perfil: String(data.perfil || ""),
     usuarioNome: String(data.usuario_nome || ""),
     servidorAgora: String(data.servidor_agora || ""),

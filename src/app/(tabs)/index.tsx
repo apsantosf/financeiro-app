@@ -13,7 +13,7 @@ import {
   View,
 } from "react-native";
 import { CampoDataBr } from "../../components/CampoDataBr";
-import { Lancamento } from "../../database/db";
+import { getUsuarioSyncPerfil } from "../../database/db";
 import {
   competenciaHoje,
   dataLimiteFechamentoBr,
@@ -33,6 +33,7 @@ import {
   getDadosMes,
   getOcultarEstornados,
   identificarLancamentosEstornados,
+  LancamentoDetalhado,
   podeEditarOuExcluirLancamento,
   salvarLancamento,
   setOcultarEstornados,
@@ -65,10 +66,12 @@ export default function TelaResumo() {
   const router = useRouter();
   const [comp, setComp] = useState(competenciaHoje());
   const [dados, setDados] = useState<DadosMes | null>(null);
+  const [perfilSync, setPerfilSync] = useState("");
   const [ocultarEstornados, setOcultarEstornadosState] = useState(false);
 
   // Modal Novo Lançamento
   const [modalNovo, setModalNovo] = useState(false);
+  const [contaLancUuid, setContaLancUuid] = useState("");
   const [tipo, setTipo] = useState<"DESPESA" | "RECEITA" | "APLICACAO">(
     "DESPESA",
   );
@@ -87,7 +90,9 @@ export default function TelaResumo() {
     useState<TipoValorParcelado>("VALOR_PARCELA");
 
   // Modal Editar Lançamento
-  const [itemEdicao, setItemEdicao] = useState<Lancamento | null>(null);
+  const [itemEdicao, setItemEdicao] = useState<LancamentoDetalhado | null>(
+    null,
+  );
   const [edTipo, setEdTipo] = useState<"DESPESA" | "RECEITA" | "APLICACAO">(
     "DESPESA",
   );
@@ -104,7 +109,9 @@ export default function TelaResumo() {
   );
 
   // Modal Excluir Lançamento
-  const [itemExclusao, setItemExclusao] = useState<Lancamento | null>(null);
+  const [itemExclusao, setItemExclusao] = useState<LancamentoDetalhado | null>(
+    null,
+  );
   const [escopoExclusao, setEscopoExclusao] = useState<"UNICO" | "FUTUROS">(
     "UNICO",
   );
@@ -118,7 +125,9 @@ export default function TelaResumo() {
   const [trObs, setTrObs] = useState("");
 
   // Modal Alterar Status
-  const [itemStatus, setItemStatus] = useState<Lancamento | null>(null);
+  const [itemStatus, setItemStatus] = useState<LancamentoDetalhado | null>(
+    null,
+  );
   const [stStatus, setStStatus] = useState<"PENDENTE" | "AGENDADO" | "PAGO">(
     "PENDENTE",
   );
@@ -126,20 +135,26 @@ export default function TelaResumo() {
   const [stVenc, setStVenc] = useState("");
 
   // Modal Estorno
-  const [itemEstorno, setItemEstorno] = useState<Lancamento | null>(null);
+  const [itemEstorno, setItemEstorno] = useState<LancamentoDetalhado | null>(
+    null,
+  );
   const [escopoEstorno, setEscopoEstorno] = useState<"UNICO" | "FUTUROS">(
     "UNICO",
   );
 
   const fechado = mesEstaFechado(comp);
+  const podeEscrever = perfilSync !== "VISUALIZADOR";
+  const podeEditar = !fechado && podeEscrever;
 
   const carregar = useCallback(async () => {
-    const [res, prefOcultar] = await Promise.all([
+    const [res, prefOcultar, perfil] = await Promise.all([
       getDadosMes(comp),
       getOcultarEstornados(),
+      getUsuarioSyncPerfil(),
     ]);
     setDados(res);
     setOcultarEstornadosState(prefOcultar);
+    setPerfilSync(perfil);
   }, [comp]);
 
   useFocusEffect(
@@ -148,12 +163,21 @@ export default function TelaResumo() {
     }, [carregar]),
   );
 
+  const contasOperaveis = useMemo(
+    () => (dados?.resumoBancos.todasContas ?? []).filter((c) => c.pode_operar),
+    [dados?.resumoBancos.todasContas],
+  );
+
   async function handleAlternarOcultarEstornados(valor: boolean) {
     setOcultarEstornadosState(valor);
     await setOcultarEstornados(valor);
   }
 
   function abrirNovoLancamento() {
+    const contaInicial = dados?.contaPadrao?.pode_operar
+      ? dados.contaPadrao.sync_uuid
+      : (contasOperaveis[0]?.sync_uuid ?? "");
+    setContaLancUuid(contaInicial);
     setTipo("DESPESA");
     setDescricao("");
     setValorTxt("");
@@ -166,7 +190,8 @@ export default function TelaResumo() {
     setModalNovo(true);
   }
 
-  function abrirModalEdicao(item: Lancamento) {
+  function abrirModalEdicao(item: LancamentoDetalhado) {
+    if (!podeEditar || !item.pode_operar) return;
     setItemEdicao(item);
     setEdTipo(item.tipo);
     setEdDescricao(item.descricao);
@@ -215,7 +240,8 @@ export default function TelaResumo() {
     }
   }
 
-  function abrirModalExclusao(item: Lancamento) {
+  function abrirModalExclusao(item: LancamentoDetalhado) {
+    if (!podeEditar || !item.pode_operar) return;
     setItemExclusao(item);
     setEscopoExclusao("UNICO");
   }
@@ -239,14 +265,19 @@ export default function TelaResumo() {
 
   function abrirModalTransferencia() {
     const contas = dados?.resumoBancos.todasContas ?? [];
-    if (contas.length < 2) {
-      avisar("Bancos", "Cadastre ao menos 2 bancos ativos para transferir.");
+    if (contas.length < 2 || contasOperaveis.length === 0) {
+      avisar(
+        "Bancos",
+        "É necessário possuir ao menos 1 banco operável e 2 bancos ativos para transferir.",
+      );
       return;
     }
-    const orig = dados?.contaPadrao?.sync_uuid ?? contas[0].sync_uuid;
+    const orig = dados?.contaPadrao?.pode_operar
+      ? dados.contaPadrao.sync_uuid
+      : contasOperaveis[0].sync_uuid;
     const dest =
       contas.find((c) => c.sync_uuid !== orig)?.sync_uuid ??
-      contas[1].sync_uuid;
+      contas[0].sync_uuid;
     setTrOrigemUuid(orig);
     setTrDestinoUuid(dest);
     setTrValorTxt("");
@@ -310,7 +341,7 @@ export default function TelaResumo() {
         tipo_valor: tipoValorLanc,
         data_agendamento: agendIso,
         data_vencimento: vencIso,
-        conta_sync_uuid: dados?.contaPadrao?.sync_uuid ?? null,
+        conta_sync_uuid: contaLancUuid || dados?.contaPadrao?.sync_uuid || null,
       });
       setModalNovo(false);
       await carregar();
@@ -319,8 +350,8 @@ export default function TelaResumo() {
     }
   }
 
-  function abrirModalStatus(item: Lancamento) {
-    if (fechado || item.eh_transferencia === 1) return;
+  function abrirModalStatus(item: LancamentoDetalhado) {
+    if (!podeEditar || !item.pode_operar || item.eh_transferencia === 1) return;
     setItemStatus(item);
     setStStatus(item.status);
     setStAgend(isoParaBr(item.data_agendamento));
@@ -353,7 +384,8 @@ export default function TelaResumo() {
     }
   }
 
-  function abrirModalEstorno(item: Lancamento) {
+  function abrirModalEstorno(item: LancamentoDetalhado) {
+    if (!podeEditar || !item.pode_operar) return;
     setItemEstorno(item);
     setEscopoEstorno("UNICO");
   }
@@ -381,7 +413,7 @@ export default function TelaResumo() {
     return gerarPreviaParcelas(val, qtd, tipoValorLanc);
   }, [frequencia, valorTxt, qtdMeses, tipoValorLanc]);
 
-  function renderLinhaLancamento(l: Lancamento) {
+  function renderLinhaLancamento(l: LancamentoDetalhado) {
     const ehEstorno = l.valor < 0;
     const jaEstornado = !ehEstorno && idsEstornados.has(l.sync_uuid);
     const envolvidoEstorno = ehEstorno || jaEstornado;
@@ -390,8 +422,11 @@ export default function TelaResumo() {
       return null;
     }
 
+    const itemPodeOperar = podeEditar && l.pode_operar;
     const podeEditarExcluir =
-      !fechado && podeEditarOuExcluirLancamento(l, idsEstornados);
+      itemPodeOperar && podeEditarOuExcluirLancamento(l, idsEstornados);
+    const donoBloqueado =
+      l.conta_titular_nome || l.cartao_titular_nome || "outro usuário";
     const cor = COR_BADGE[l.status] ?? COR_BADGE.PENDENTE;
     const avisoVenc =
       !envolvidoEstorno && l.status !== "PAGO"
@@ -409,6 +444,19 @@ export default function TelaResumo() {
         : l.status === "AGENDADO"
           ? styles.rowAgendado
           : null;
+
+    const partesMeta: string[] = [];
+    if (l.conta_nome) {
+      partesMeta.push(
+        `Banco: ${l.conta_nome}${l.conta_titular_nome ? ` (${l.conta_titular_nome})` : ""}`,
+      );
+    }
+    if (l.data_vencimento) {
+      partesMeta.push(`Venc: ${formatarDataCurta(l.data_vencimento)}`);
+    }
+    if (l.data_agendamento) {
+      partesMeta.push(`Agend: ${formatarDataCurta(l.data_agendamento)}`);
+    }
 
     return (
       <View key={l.sync_uuid} style={[styles.rowItem, estiloLinha]}>
@@ -429,28 +477,13 @@ export default function TelaResumo() {
             ) : null}
           </View>
 
-          <View style={styles.metaRow}>
-            {l.data_vencimento ? (
-              <Text
-                style={[
-                  styles.metaText,
-                  envolvidoEstorno && styles.metaEstorno,
-                ]}
-              >
-                Venc: {formatarDataCurta(l.data_vencimento)}
-              </Text>
-            ) : null}
-            {l.data_agendamento ? (
-              <Text
-                style={[
-                  styles.metaText,
-                  envolvidoEstorno && styles.metaEstorno,
-                ]}
-              >
-                • Agend: {formatarDataCurta(l.data_agendamento)}
-              </Text>
-            ) : null}
-          </View>
+          {partesMeta.length > 0 ? (
+            <Text
+              style={[styles.metaText, envolvidoEstorno && styles.metaEstorno]}
+            >
+              {partesMeta.join(" • ")}
+            </Text>
+          ) : null}
 
           {avisoVenc ? (
             <View
@@ -488,9 +521,9 @@ export default function TelaResumo() {
             <Pressable
               style={[styles.badge, { backgroundColor: cor.bg }]}
               onPress={() => abrirModalStatus(l)}
-              disabled={fechado || envolvidoEstorno}
+              disabled={!itemPodeOperar || envolvidoEstorno}
               {...webTooltip(
-                !fechado && !envolvidoEstorno
+                itemPodeOperar && !envolvidoEstorno
                   ? "Clique para alterar status ou datas (Pendente / Agendado / Pago)"
                   : undefined,
               )}
@@ -519,7 +552,7 @@ export default function TelaResumo() {
                   <Text style={styles.btnExcluirText}>✕ Excluir</Text>
                 </Pressable>
               </>
-            ) : !fechado && !envolvidoEstorno ? (
+            ) : itemPodeOperar && !envolvidoEstorno ? (
               <Pressable
                 style={styles.btnEstorno}
                 onPress={() => abrirModalEstorno(l)}
@@ -530,6 +563,17 @@ export default function TelaResumo() {
               >
                 <Text style={styles.btnEstornoText}>↩ Estornar</Text>
               </Pressable>
+            ) : podeEditar && !l.pode_operar && !envolvidoEstorno ? (
+              <View
+                style={styles.badgeBloqueado}
+                {...webTooltip(
+                  `Particular de ${donoBloqueado} — somente visualização`,
+                )}
+              >
+                <Text style={styles.badgeBloqueadoText}>
+                  🔒 {donoBloqueado}
+                </Text>
+              </View>
             ) : null}
           </View>
         </View>
@@ -538,6 +582,7 @@ export default function TelaResumo() {
   }
 
   const nomePadrao = dados?.contaPadrao?.nome ?? "Principal";
+  const resumoPadrao = dados?.resumoContaPadrao;
   const despP1 =
     dados?.lancamentos.filter(
       (l) => l.tipo === "DESPESA" && l.periodo === "ATE_15",
@@ -568,17 +613,22 @@ export default function TelaResumo() {
         </Pressable>
 
         <View style={styles.navCenter}>
-          <Text style={styles.navTitle}>
-            {tituloCompetencia(comp)} ({nomePadrao})
-          </Text>
-          {comp !== competenciaHoje() ? (
-            <Pressable
-              onPress={() => setComp(competenciaHoje())}
-              {...webTooltip("Voltar para o mês atual")}
-            >
-              <Text style={styles.hojeLink}>Voltar para Hoje</Text>
-            </Pressable>
-          ) : null}
+          <Text style={styles.navTitle}>{tituloCompetencia(comp)}</Text>
+          <View style={styles.navSubRow}>
+            <View style={styles.badgePadraoTopo}>
+              <Text style={styles.badgePadraoTopoText}>
+                🏦 Seu padrão: {nomePadrao}
+              </Text>
+            </View>
+            {comp !== competenciaHoje() ? (
+              <Pressable
+                onPress={() => setComp(competenciaHoje())}
+                {...webTooltip("Voltar para o mês atual")}
+              >
+                <Text style={styles.hojeLink}>Hoje</Text>
+              </Pressable>
+            ) : null}
+          </View>
         </View>
 
         <Pressable
@@ -599,17 +649,21 @@ export default function TelaResumo() {
                 Mês Fechado (após {dataLimiteFechamentoBr(comp)})
               </Text>
             </View>
-          ) : (
+          ) : !podeEscrever ? (
+            <View style={styles.badgeSomenteLeitura}>
+              <Text style={styles.badgeSomenteLeituraText}>
+                Somente Leitura (Visualizador)
+              </Text>
+            </View>
+          ) : contasOperaveis.length > 0 ? (
             <Pressable
               style={styles.btnNovo}
               onPress={abrirNovoLancamento}
               {...webTooltip("Incluir nova despesa, receita ou aplicação")}
             >
-              <Text style={styles.btnNovoText}>
-                + Novo Lançamento ({nomePadrao})
-              </Text>
+              <Text style={styles.btnNovoText}>+ Novo Lançamento</Text>
             </Pressable>
-          )}
+          ) : null}
 
           <View
             style={styles.filtroEstornoRow}
@@ -644,9 +698,9 @@ export default function TelaResumo() {
           </View>
         ) : null}
 
-        {dados ? (
+        {dados && resumoPadrao ? (
           <>
-            {/* Resumo do Mês */}
+            {/* Resumo do Mês (exclusivamente do Banco Padrão do usuário) */}
             <View style={styles.card}>
               <View style={[styles.cardHeader, { backgroundColor: "#1f2937" }]}>
                 <Text style={styles.cardHeaderWhite}>
@@ -659,38 +713,38 @@ export default function TelaResumo() {
                   <Text
                     style={[
                       styles.bold,
-                      dados.saldoMesAnterior < 0 ? styles.neg : styles.pos,
+                      resumoPadrao.saldo_anterior < 0 ? styles.neg : styles.pos,
                     ]}
                   >
-                    {brl(dados.saldoMesAnterior)}
+                    {brl(resumoPadrao.saldo_anterior)}
                   </Text>
                 </View>
 
                 <View style={styles.resumoRow}>
                   <Text style={styles.bold}>Receitas (Total)</Text>
                   <Text style={[styles.bold, styles.pos]}>
-                    {brl(dados.totais.receita_prevista)}
+                    {brl(resumoPadrao.rec_total)}
                   </Text>
                 </View>
                 <Text style={styles.subResumo}>
-                  Pagas: {brl(dados.resumo.rec_pago)} • Agend:{" "}
-                  {brl(dados.resumo.rec_agendado)} • Pend:{" "}
-                  {brl(dados.resumo.rec_pendente)}
+                  Pagas: {brl(resumoPadrao.rec_pago)} • Agend:{" "}
+                  {brl(resumoPadrao.rec_agendado)} • Pend:{" "}
+                  {brl(resumoPadrao.rec_pendente)}
                 </Text>
 
                 <View style={[styles.resumoRow, { marginTop: 6 }]}>
                   <Text style={styles.bold}>Despesas (Total)</Text>
                   <Text style={[styles.bold, styles.neg]}>
-                    {brl(dados.totais.total_despesas)}
+                    {brl(resumoPadrao.desp_total)}
                   </Text>
                 </View>
                 <Text style={styles.subResumo}>
-                  Pagas (c/ Diários): {brl(dados.resumo.desp_pago)} • Agend:{" "}
-                  {brl(dados.resumo.desp_agendado)} • Pend:{" "}
-                  {brl(dados.resumo.desp_pendente)}
+                  Pagas (c/ Diários): {brl(resumoPadrao.desp_pago)} • Agend:{" "}
+                  {brl(resumoPadrao.desp_agendado)} • Pend:{" "}
+                  {brl(resumoPadrao.desp_pendente)}
                 </Text>
 
-                {Math.abs(dados.totais.transferencia_liquido) > 0.001 ? (
+                {Math.abs(resumoPadrao.transf_liquido) > 0.001 ? (
                   <View style={[styles.resumoRow, { marginTop: 6 }]}>
                     <Text style={[styles.bold, { color: "#0d6efd" }]}>
                       Transferências (Líq.)
@@ -698,13 +752,13 @@ export default function TelaResumo() {
                     <Text
                       style={[
                         styles.bold,
-                        dados.totais.transferencia_liquido < 0
+                        resumoPadrao.transf_liquido < 0
                           ? styles.neg
                           : styles.pos,
                       ]}
                     >
-                      {dados.totais.transferencia_liquido >= 0 ? "+" : "-"}
-                      {brl(Math.abs(dados.totais.transferencia_liquido))}
+                      {resumoPadrao.transf_liquido >= 0 ? "+" : "-"}
+                      {brl(Math.abs(resumoPadrao.transf_liquido))}
                     </Text>
                   </View>
                 ) : null}
@@ -715,12 +769,12 @@ export default function TelaResumo() {
                   <Text
                     style={[
                       styles.bold,
-                      dados.totais.total_geral_projetado < 0
+                      resumoPadrao.total_geral_projetado < 0
                         ? styles.neg
                         : styles.pos,
                     ]}
                   >
-                    {brl(dados.totais.total_geral_projetado)}
+                    {brl(resumoPadrao.total_geral_projetado)}
                   </Text>
                 </View>
                 <View style={[styles.resumoRow, styles.saldoRealBox]}>
@@ -728,18 +782,16 @@ export default function TelaResumo() {
                   <Text
                     style={[
                       styles.bold,
-                      dados.totais.saldo_real_acumulado < 0
-                        ? styles.neg
-                        : styles.pos,
+                      resumoPadrao.saldo_real < 0 ? styles.neg : styles.pos,
                     ]}
                   >
-                    {brl(dados.totais.saldo_real_acumulado)}
+                    {brl(resumoPadrao.saldo_real)}
                   </Text>
                 </View>
               </View>
             </View>
 
-            {/* Cheque Especial */}
+            {/* Cheque Especial (Banco Padrão) */}
             <View
               style={[
                 styles.card,
@@ -804,13 +856,15 @@ export default function TelaResumo() {
               </View>
             </View>
 
-            {/* Card: Saldo Soma dos Bancos */}
+            {/* Card: Saldo Soma dos Bancos (Consolidado de TODOS os bancos) */}
             <View style={[styles.card, { borderColor: "#0d6efd" }]}>
               <View style={[styles.cardHeader, styles.bancosHeader]}>
                 <Text style={styles.cardHeaderWhite}>
                   Saldo Soma dos Bancos
                 </Text>
-                {!fechado && dados.resumoBancos.todasContas.length >= 2 ? (
+                {podeEditar &&
+                contasOperaveis.length > 0 &&
+                dados.resumoBancos.todasContas.length >= 2 ? (
                   <Pressable
                     style={styles.btnTransferirHeader}
                     onPress={abrirModalTransferencia}
@@ -838,47 +892,62 @@ export default function TelaResumo() {
                 </View>
 
                 {dados.resumoBancos.contaPadrao ? (
-                  <View
-                    style={styles.bancoPadraoBox}
-                    {...webTooltip(
-                      "Banco atualmente em foco na tela principal",
-                    )}
-                  >
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 6,
-                      }}
-                    >
-                      <Text style={styles.bold}>
-                        {dados.resumoBancos.contaPadrao.nome}
-                      </Text>
-                      <View style={styles.badgePadrao}>
-                        <Text style={styles.badgePadraoText}>
-                          {dados.ehPadraoGlobal ? "Padrão" : "Seu banco"}
-                        </Text>
-                      </View>
-                    </View>
-                    <Text
-                      style={[
-                        styles.bold,
-                        dados.resumoBancos.contaPadrao.saldo_atual < 0
-                          ? styles.neg
-                          : dados.resumoBancos.contaPadrao.saldo_atual > 0
-                            ? styles.pos
-                            : styles.muted,
-                      ]}
-                    >
-                      {brl(dados.resumoBancos.contaPadrao.saldo_atual)}
+                  <>
+                    <Text style={styles.bancosSubLabel}>
+                      Seu banco padrão (toque para extrato):
                     </Text>
-                  </View>
+                    <Pressable
+                      style={styles.bancoPadraoBox}
+                      onPress={() =>
+                        router.push({
+                          pathname: "/conta-extrato" as any,
+                          params: {
+                            conta_uuid:
+                              dados.resumoBancos.contaPadrao!.sync_uuid,
+                            comp,
+                          },
+                        })
+                      }
+                      {...webTooltip(
+                        `Abrir extrato de ${dados.resumoBancos.contaPadrao.nome}`,
+                      )}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 6,
+                          flexWrap: "wrap",
+                          flex: 1,
+                        }}
+                      >
+                        <Text style={styles.bold}>
+                          {dados.resumoBancos.contaPadrao.nome}
+                        </Text>
+                        <View style={styles.badgePadrao}>
+                          <Text style={styles.badgePadraoText}>Seu padrão</Text>
+                        </View>
+                      </View>
+                      <Text
+                        style={[
+                          styles.bold,
+                          dados.resumoBancos.contaPadrao.saldo_atual < 0
+                            ? styles.neg
+                            : dados.resumoBancos.contaPadrao.saldo_atual > 0
+                              ? styles.pos
+                              : styles.muted,
+                        ]}
+                      >
+                        {brl(dados.resumoBancos.contaPadrao.saldo_atual)}
+                      </Text>
+                    </Pressable>
+                  </>
                 ) : null}
 
                 {dados.resumoBancos.contasSecundarias.length > 0 ? (
                   <>
                     <Text style={styles.bancosSubLabel}>
-                      Outros bancos (toque para extrato/lançar):
+                      Demais bancos (toque para extrato):
                     </Text>
                     <View style={{ gap: 6 }}>
                       {dados.resumoBancos.contasSecundarias.map((bSec) => (
@@ -895,7 +964,31 @@ export default function TelaResumo() {
                             `Abrir extrato e lançamentos de ${bSec.nome}`,
                           )}
                         >
-                          <Text style={styles.bancoSecNome}>{bSec.nome}</Text>
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: 5,
+                              flex: 1,
+                              paddingRight: 8,
+                            }}
+                          >
+                            <Text style={styles.bancoSecNome}>{bSec.nome}</Text>
+                            {!bSec.pode_operar ? (
+                              <View style={styles.badgeBloqueado}>
+                                <Text style={styles.badgeBloqueadoText}>
+                                  🔒 {bSec.titular_nome || "Particular"}
+                                </Text>
+                              </View>
+                            ) : bSec.titular_nome ? (
+                              <View style={styles.badgeTitular}>
+                                <Text style={styles.badgeTitularText}>
+                                  {bSec.titular_nome}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
                           <Text
                             style={[
                               styles.bold,
@@ -954,7 +1047,9 @@ export default function TelaResumo() {
                 {...webTooltip("Abrir lista e lançamento de gastos diários")}
               >
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.itemDesc}>Gastos Diversos (Diários)</Text>
+                  <Text style={styles.itemDesc}>
+                    Gastos Diversos (Diários — Todos os Bancos)
+                  </Text>
                   <Text style={styles.metaText}>Toque para ver ou lançar</Text>
                 </View>
                 <View style={styles.rowRight}>
@@ -992,14 +1087,14 @@ export default function TelaResumo() {
               </View>
             </View>
 
-            {/* Transferências do Mês (exibido somente quando houver) */}
+            {/* Transferências do Mês (Consolidado) */}
             {transferencias.length > 0 ? (
               <View style={[styles.card, { borderColor: "#9ec5fe" }]}>
                 <View
                   style={[styles.cardHeader, { backgroundColor: "#cfe2ff" }]}
                 >
                   <Text style={[styles.cardHeaderText, { color: "#052c65" }]}>
-                    ⇄ Transferências do Mês ({nomePadrao})
+                    ⇄ Transferências do Mês (Consolidado)
                   </Text>
                 </View>
                 {transferencias.map((t) => {
@@ -1013,6 +1108,8 @@ export default function TelaResumo() {
                     return null;
                   }
                   const valSigned = t.tipo === "RECEITA" ? t.valor : -t.valor;
+                  const itemPodeOperar = podeEditar && t.pode_operar;
+                  const donoBloqueado = t.conta_titular_nome || "outro usuário";
                   return (
                     <View
                       key={t.sync_uuid}
@@ -1044,6 +1141,28 @@ export default function TelaResumo() {
                             </View>
                           ) : null}
                         </View>
+                        {t.conta_nome ? (
+                          <Text
+                            style={[
+                              styles.metaText,
+                              envolvidoEstorno && styles.metaEstorno,
+                            ]}
+                          >
+                            Banco: {t.conta_nome}
+                            {t.data_vencimento
+                              ? ` • Data: ${formatarDataCurta(t.data_vencimento)}`
+                              : ""}
+                          </Text>
+                        ) : t.data_vencimento ? (
+                          <Text
+                            style={[
+                              styles.metaText,
+                              envolvidoEstorno && styles.metaEstorno,
+                            ]}
+                          >
+                            Data: {formatarDataCurta(t.data_vencimento)}
+                          </Text>
+                        ) : null}
                         {t.observacao ? (
                           <Text
                             style={[
@@ -1052,16 +1171,6 @@ export default function TelaResumo() {
                             ]}
                           >
                             Obs.: {t.observacao}
-                          </Text>
-                        ) : null}
-                        {t.data_vencimento ? (
-                          <Text
-                            style={[
-                              styles.metaText,
-                              envolvidoEstorno && styles.metaEstorno,
-                            ]}
-                          >
-                            Data: {formatarDataCurta(t.data_vencimento)}
                           </Text>
                         ) : null}
                       </View>
@@ -1076,7 +1185,7 @@ export default function TelaResumo() {
                           {valSigned >= 0 ? "+" : "-"}
                           {brl(Math.abs(valSigned))}
                         </Text>
-                        {!fechado && !envolvidoEstorno ? (
+                        {itemPodeOperar && !envolvidoEstorno ? (
                           <Pressable
                             style={styles.btnEstorno}
                             onPress={() => abrirModalEstorno(t)}
@@ -1088,6 +1197,14 @@ export default function TelaResumo() {
                               ↩ Estornar
                             </Text>
                           </Pressable>
+                        ) : podeEditar &&
+                          !t.pode_operar &&
+                          !envolvidoEstorno ? (
+                          <View style={styles.badgeBloqueado}>
+                            <Text style={styles.badgeBloqueadoText}>
+                              🔒 {donoBloqueado}
+                            </Text>
+                          </View>
                         ) : null}
                       </View>
                     </View>
@@ -1119,8 +1236,47 @@ export default function TelaResumo() {
           <View style={styles.modalCard}>
             <ScrollView keyboardShouldPersistTaps="handled">
               <Text style={styles.modalTitle}>
-                Novo Lançamento ({nomePadrao} — {tituloCompetencia(comp)})
+                Novo Lançamento ({tituloCompetencia(comp)})
               </Text>
+
+              <Text style={styles.label}>Banco / Conta</Text>
+              <View style={styles.chipRow}>
+                {(dados?.resumoBancos.todasContas ?? []).map((c) => {
+                  const ativo = contaLancUuid === c.sync_uuid;
+                  const bloqueado = !c.pode_operar;
+                  return (
+                    <Pressable
+                      key={`novo-conta-${c.sync_uuid}`}
+                      disabled={bloqueado}
+                      style={[
+                        styles.chip,
+                        ativo && styles.chipAzulAtivo,
+                        bloqueado && styles.chipDesabilitado,
+                      ]}
+                      onPress={() => setContaLancUuid(c.sync_uuid)}
+                      {...webTooltip(
+                        bloqueado
+                          ? `Particular de ${c.titular_nome || "outro usuário"} — bloqueado para lançamento`
+                          : undefined,
+                      )}
+                    >
+                      <Text
+                        style={[
+                          styles.chipText,
+                          ativo && styles.chipTextAtivo,
+                          bloqueado && styles.chipTextDesabilitado,
+                        ]}
+                      >
+                        {bloqueado ? "🔒 " : ""}
+                        {c.nome}
+                        {!bloqueado && c.eh_padrao_usuario
+                          ? " (Seu padrão)"
+                          : ""}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
 
               <Text style={styles.label}>Tipo</Text>
               <View style={styles.chipRow}>
@@ -1555,25 +1711,38 @@ export default function TelaResumo() {
 
               <Text style={styles.label}>Banco de Origem (Saída)</Text>
               <View style={styles.chipRow}>
-                {(dados?.resumoBancos.todasContas ?? []).map((c) => (
-                  <Pressable
-                    key={`orig-${c.sync_uuid}`}
-                    style={[
-                      styles.chip,
-                      trOrigemUuid === c.sync_uuid && styles.chipAzulAtivo,
-                    ]}
-                    onPress={() => setTrOrigemUuid(c.sync_uuid)}
-                  >
-                    <Text
+                {(dados?.resumoBancos.todasContas ?? []).map((c) => {
+                  const ativo = trOrigemUuid === c.sync_uuid;
+                  const bloqueado = !c.pode_operar;
+                  return (
+                    <Pressable
+                      key={`orig-${c.sync_uuid}`}
+                      disabled={bloqueado}
                       style={[
-                        styles.chipText,
-                        trOrigemUuid === c.sync_uuid && styles.chipTextAtivo,
+                        styles.chip,
+                        ativo && styles.chipAzulAtivo,
+                        bloqueado && styles.chipDesabilitado,
                       ]}
+                      onPress={() => setTrOrigemUuid(c.sync_uuid)}
+                      {...webTooltip(
+                        bloqueado
+                          ? `Particular de ${c.titular_nome || "outro usuário"} — não pode ser origem`
+                          : undefined,
+                      )}
                     >
-                      {c.nome}
-                    </Text>
-                  </Pressable>
-                ))}
+                      <Text
+                        style={[
+                          styles.chipText,
+                          ativo && styles.chipTextAtivo,
+                          bloqueado && styles.chipTextDesabilitado,
+                        ]}
+                      >
+                        {bloqueado ? "🔒 " : ""}
+                        {c.nome}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
               </View>
 
               <Text style={styles.label}>Banco de Destino (Entrada)</Text>
@@ -1802,9 +1971,30 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   navBtnText: { fontSize: 16, fontWeight: "700", color: "#374151" },
-  navCenter: { alignItems: "center" },
+  navCenter: { alignItems: "center", flex: 1, paddingHorizontal: 6 },
   navTitle: { fontSize: 15, fontWeight: "700", color: "#111827" },
-  hojeLink: { fontSize: 12, color: "#0d6efd", marginTop: 2 },
+  navSubRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    marginTop: 3,
+    flexWrap: "wrap",
+  },
+  badgePadraoTopo: {
+    backgroundColor: "#fff8db",
+    borderWidth: 1,
+    borderColor: "#f0d57a",
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+    borderRadius: 99,
+  },
+  badgePadraoTopoText: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: "#664d03",
+  },
+  hojeLink: { fontSize: 12, color: "#0d6efd", fontWeight: "600" },
   scrollContent: { padding: 12, paddingBottom: 28 },
   topActionRow: { marginBottom: 10, gap: 8 },
   btnNovo: {
@@ -1821,6 +2011,19 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   badgeFechadoText: { color: "#fff", fontSize: 13, fontWeight: "600" },
+  badgeSomenteLeitura: {
+    backgroundColor: "#cff4fc",
+    borderWidth: 1,
+    borderColor: "#9eeaf9",
+    paddingVertical: 8,
+    borderRadius: 8,
+    alignItems: "center",
+  },
+  badgeSomenteLeituraText: {
+    color: "#055160",
+    fontSize: 13,
+    fontWeight: "700",
+  },
   filtroEstornoRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -1900,7 +2103,7 @@ const styles = StyleSheet.create({
     borderColor: "#f0d57a",
     borderRadius: 6,
     paddingHorizontal: 10,
-    paddingVertical: 7,
+    paddingVertical: 8,
     marginBottom: 8,
   },
   badgePadrao: {
@@ -1910,6 +2113,24 @@ const styles = StyleSheet.create({
     borderRadius: 99,
   },
   badgePadraoText: { color: "#111827", fontSize: 10, fontWeight: "700" },
+  badgeBloqueado: {
+    backgroundColor: "#f3f4f6",
+    borderWidth: 1,
+    borderColor: "#d1d5db",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 4,
+  },
+  badgeBloqueadoText: { fontSize: 10, fontWeight: "600", color: "#6b7280" },
+  badgeTitular: {
+    backgroundColor: "#e0f2fe",
+    borderWidth: 1,
+    borderColor: "#bae6fd",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 4,
+  },
+  badgeTitularText: { fontSize: 10, fontWeight: "600", color: "#0369a1" },
   bancosSubLabel: { fontSize: 11, color: "#6b7280", marginBottom: 6 },
   bancoSecBtn: {
     flexDirection: "row",
@@ -1990,8 +2211,7 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: "#842029",
   },
-  metaRow: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 },
-  metaText: { fontSize: 11, color: "#6b7280" },
+  metaText: { fontSize: 11, color: "#6b7280", marginTop: 2 },
   metaEstorno: { color: "#9b4b52" },
   alertaInline: {
     fontSize: 11,
@@ -2127,8 +2347,14 @@ const styles = StyleSheet.create({
   chipAtivo: { backgroundColor: "#198754", borderColor: "#198754" },
   chipAzulAtivo: { backgroundColor: "#0d6efd", borderColor: "#0d6efd" },
   chipVermelhoAtivo: { backgroundColor: "#dc3545", borderColor: "#dc3545" },
+  chipDesabilitado: {
+    backgroundColor: "#f3f4f6",
+    borderColor: "#e5e7eb",
+    opacity: 0.65,
+  },
   chipText: { fontSize: 12, color: "#374151", fontWeight: "600" },
   chipTextAtivo: { color: "#fff" },
+  chipTextDesabilitado: { color: "#9ca3af" },
   modalActions: {
     flexDirection: "row",
     justifyContent: "flex-end",

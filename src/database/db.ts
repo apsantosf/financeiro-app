@@ -11,6 +11,27 @@ export function normalizarPeriodo(valor: unknown): PeriodoDespesa | null {
   return null;
 }
 
+export function normalizarUsuarioId(valor: unknown): number | null {
+  if (valor === null || valor === undefined || valor === "") return null;
+  const n = Number(valor);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+}
+
+/**
+ * Regra v1.5.0 de titularidade (em paridade com o PHP):
+ * - titularUsuarioId == null -> Compartilhado / Empresa (todos operam).
+ * - usuarioLogadoId <= 0     -> App operando offline sem vínculo (todos operam).
+ * - Caso contrário           -> Somente o titular pode lançar/editar/excluir/estornar.
+ */
+export function usuarioPodeOperar(
+  titularUsuarioId: number | null | undefined,
+  usuarioLogadoId: number,
+): boolean {
+  if (!titularUsuarioId || titularUsuarioId <= 0) return true;
+  if (!usuarioLogadoId || usuarioLogadoId <= 0) return true;
+  return titularUsuarioId === usuarioLogadoId;
+}
+
 export interface ContaBancaria {
   sync_uuid: string;
   nome: string;
@@ -19,6 +40,8 @@ export interface ContaBancaria {
   limite_cheque_especial: number;
   saldo_inicial: number;
   eh_padrao: number; // 1 ou 0
+  usuario_id: number | null; // null = Compartilhado/Empresa
+  titular_nome?: string | null;
   excluido_em?: string | null;
   atualizado_em: string;
   pendente_sync: number;
@@ -32,6 +55,8 @@ export interface CartaoCredito {
   dia_vencimento: number;
   ativo: number; // 1 ou 0
   conta_sync_uuid: string | null;
+  usuario_id: number | null; // null = Compartilhado/Empresa
+  titular_nome?: string | null;
   atualizado_em: string;
   pendente_sync: number;
 }
@@ -146,6 +171,8 @@ export async function lerBanco(): Promise<BancoLocal> {
       limite_cheque_especial: Number(c.limite_cheque_especial ?? 0),
       saldo_inicial: Number(c.saldo_inicial ?? 0),
       eh_padrao: Number(c.eh_padrao ?? 0),
+      usuario_id: normalizarUsuarioId(c.usuario_id),
+      titular_nome: c.titular_nome ? String(c.titular_nome) : null,
       pendente_sync: Number(c.pendente_sync ?? 0),
     }));
 
@@ -157,6 +184,8 @@ export async function lerBanco(): Promise<BancoLocal> {
         dia_vencimento: Number(ct.dia_vencimento ?? 20),
         ativo: Number(ct.ativo ?? 1),
         conta_sync_uuid: ct.conta_sync_uuid ?? null,
+        usuario_id: normalizarUsuarioId(ct.usuario_id),
+        titular_nome: ct.titular_nome ? String(ct.titular_nome) : null,
         pendente_sync: Number(ct.pendente_sync ?? 0),
       }),
     );
@@ -219,4 +248,14 @@ export async function setConfig(chave: string, valor: string): Promise<void> {
   const map: Record<string, string> = raw ? JSON.parse(raw) : {};
   map[chave] = valor;
   await AsyncStorage.setItem(KEY_CONFIG, JSON.stringify(map));
+}
+
+export async function getUsuarioSyncId(): Promise<number> {
+  const raw = await getConfig("sync_usuario_id", "0");
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+export async function getUsuarioSyncPerfil(): Promise<string> {
+  return (await getConfig("sync_usuario_perfil", "")).toUpperCase();
 }
