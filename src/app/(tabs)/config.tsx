@@ -63,6 +63,9 @@ import {
 import { webTooltip } from "../../utils/tooltip";
 import { avisar, brl, confirmar } from "../../utils/ui";
 
+const URL_MANUAL =
+  "https://drive.google.com/file/d/1fGHA0WPsk2FK8vt4TDbA2IsZLudelLJy/view?usp=sharing";
+
 const STATUS_BIO_INICIAL: StatusBiometria = {
   suportada: false,
   cadastrada: false,
@@ -428,6 +431,21 @@ export default function TelaConfig() {
       }
     } finally {
       setOcupadoBio(false);
+    }
+  }
+
+  async function handleAbrirManual() {
+    try {
+      if (Platform.OS === "web" && typeof window !== "undefined") {
+        window.open(URL_MANUAL, "_blank", "noopener,noreferrer");
+        return;
+      }
+      await Linking.openURL(URL_MANUAL);
+    } catch {
+      avisar(
+        "Erro",
+        "Não foi possível abrir o Manual do Usuário neste aparelho.",
+      );
     }
   }
 
@@ -1068,7 +1086,37 @@ export default function TelaConfig() {
         <Text style={styles.btnBloquearText}>Bloquear Aplicação</Text>
       </Pressable>
 
-      <Text style={styles.versaoRodape}>APP Financeiro v1.5.0</Text>
+      {/* Ajuda / Manual do Usuário */}
+      <View style={styles.card}>
+        <View style={styles.cardHeader}>
+          <Text style={styles.cardHeaderText}>Ajuda e Documentação</Text>
+        </View>
+        <View style={styles.cardBody}>
+          <Text style={[styles.helperText, { marginTop: 0 }]}>
+            Consulte o passo a passo completo do sistema Web, do Aplicativo e da
+            sincronização Wi-Fi.
+          </Text>
+          <Pressable style={styles.btnManual} onPress={handleAbrirManual}>
+            <Ionicons name="book-outline" size={16} color="#fff" />
+            <Text style={styles.btnManualText}>
+              Abrir Manual do Usuário (PDF)
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+
+      <Pressable
+        style={styles.btnBloquear}
+        onPress={() => {
+          sinalizarBloqueioManual();
+          marcarDesbloqueado(false);
+          router.replace("/login");
+        }}
+      >
+        <Text style={styles.btnBloquearText}>Bloquear Aplicação</Text>
+      </Pressable>
+
+      <Text style={styles.versaoRodape}>APP Financeiro v1.5.1</Text>
     </ScrollView>
   );
 }
@@ -1301,6 +1349,16 @@ const styles = StyleSheet.create({
     fontSize: 12,
     marginTop: 12,
   },
+  btnManual: {
+    backgroundColor: "#0d6efd",
+    paddingVertical: 10,
+    borderRadius: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
+  btnManualText: { color: "#fff", fontWeight: "700", fontSize: 13 },
   btnBloquear: {
     backgroundColor: "#dc3545",
     paddingVertical: 11,
