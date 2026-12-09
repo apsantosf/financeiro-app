@@ -5,6 +5,7 @@ import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useState } from "react";
 import {
   ActivityIndicator,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -1074,17 +1075,6 @@ export default function TelaConfig() {
           </Pressable>
         </View>
       </View>
-
-      <Pressable
-        style={styles.btnBloquear}
-        onPress={() => {
-          sinalizarBloqueioManual();
-          marcarDesbloqueado(false);
-          router.replace("/login");
-        }}
-      >
-        <Text style={styles.btnBloquearText}>Bloquear Aplicação</Text>
-      </Pressable>
 
       {/* Ajuda / Manual do Usuário */}
       <View style={styles.card}>
