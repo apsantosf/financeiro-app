@@ -1,6 +1,8 @@
 // src/app/(tabs)/config.tsx
 
 import { Ionicons } from "@expo/vector-icons";
+import { File as ExpoFile, Paths } from "expo-file-system";
+import * as Sharing from "expo-sharing";
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useState } from "react";
 import {
@@ -56,6 +58,7 @@ import {
   sincronizarAgora,
   vincularDispositivo,
 } from "../../services/syncService";
+import { gerarScriptBackupSql } from "../../utils/exportarSql";
 import {
   formatarMoedaEntrada,
   numeroParaMoedaInput,
@@ -253,6 +256,57 @@ export default function TelaConfig() {
     }
   }
 
+  async function handleExportarSql() {
+    try {
+      const dadosLocais = await lerBanco();
+      const sqlContent = gerarScriptBackupSql(dadosLocais, usuarioSyncId || 1);
+
+      const agora = new Date();
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const carimbo = `${agora.getFullYear()}-${pad(agora.getMonth() + 1)}-${pad(agora.getDate())}_${pad(agora.getHours())}-${pad(agora.getMinutes())}`;
+      const nomeArquivo = `backup_financeiro_${carimbo}.sql`;
+
+      if (Platform.OS === "web" && typeof document !== "undefined") {
+        const blob = new Blob([sqlContent], {
+          type: "application/sql;charset=utf-8;",
+        });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.setAttribute("download", nomeArquivo);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+        avisar("Backup gerado", `Arquivo ${nomeArquivo} baixado com sucesso.`);
+        return;
+      }
+
+      const arquivo = new ExpoFile(Paths.cache, nomeArquivo);
+      arquivo.write(sqlContent);
+
+      const podeCompartilhar = await Sharing.isAvailableAsync();
+      if (!podeCompartilhar) {
+        avisar(
+          "Backup salvo",
+          `Arquivo salvo em: ${arquivo.uri}\n(Compartilhamento não disponível neste aparelho.)`,
+        );
+        return;
+      }
+
+      await Sharing.shareAsync(arquivo.uri, {
+        mimeType: "text/plain",
+        dialogTitle: "Exportar Backup SQL (.sql)",
+        UTI: "public.plain-text",
+      });
+    } catch (e: any) {
+      avisar(
+        "Erro ao exportar SQL",
+        e?.message || "Falha ao gerar o backup SQL.",
+      );
+    }
+  }
+  
   function handleRestaurarDoPc() {
     confirmar(
       "Substituir dados deste aparelho",
@@ -1091,6 +1145,12 @@ export default function TelaConfig() {
             <Text style={styles.btnManualText}>
               Abrir Manual do Usuário (PDF)
             </Text>
+          </Pressable>
+          <Pressable
+            style={[styles.btnSec, { marginTop: 8, alignItems: "center" }]}
+            onPress={handleExportarSql}
+          >
+            <Text style={styles.btnSecText}>Exportar Backup SQL (.sql)</Text>
           </Pressable>
         </View>
       </View>
