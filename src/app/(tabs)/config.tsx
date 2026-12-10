@@ -1,9 +1,10 @@
 // src/app/(tabs)/config.tsx
 
 import { Ionicons } from "@expo/vector-icons";
+import * as DocumentPicker from "expo-document-picker";
 import { File as ExpoFile, Paths } from "expo-file-system";
-import * as Sharing from "expo-sharing";
 import { useFocusEffect, useRouter } from "expo-router";
+import * as Sharing from "expo-sharing";
 import { useCallback, useState } from "react";
 import {
   ActivityIndicator,
@@ -25,6 +26,7 @@ import {
   getUsuarioSyncId,
   getUsuarioSyncPerfil,
   lerBanco,
+  salvarBanco,
   setConfig,
   usuarioPodeOperar,
 } from "../../database/db";
@@ -58,6 +60,12 @@ import {
   sincronizarAgora,
   vincularDispositivo,
 } from "../../services/syncService";
+import {
+  formatarMensagemConfirmacaoBackup,
+  gerarConteudoBackupJson,
+  gerarNomeArquivoBackupJson,
+  validarEParsearBackupJson,
+} from "../../utils/backupJson";
 import { gerarScriptBackupSql } from "../../utils/exportarSql";
 import {
   formatarMoedaEntrada,
@@ -77,6 +85,29 @@ const STATUS_BIO_INICIAL: StatusBiometria = {
   ativa: false,
   rotulo: "Biometria",
 };
+
+function selecionarArquivoJsonWeb(): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.onchange = async () => {
+      try {
+        const file = input.files?.[0];
+        if (!file) {
+          resolve(null);
+          return;
+        }
+        const texto = await file.text();
+        resolve(texto);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    input.oncancel = () => resolve(null);
+    input.click();
+  });
+}
 
 export default function TelaConfig() {
   const router = useRouter();
@@ -101,6 +132,7 @@ export default function TelaConfig() {
     Platform.OS === "web" ? "Navegador PC" : "Android",
   );
   const [ocupadoSync, setOcupadoSync] = useState(false);
+  const [ocupadoBackup, setOcupadoBackup] = useState(false);
 
   // Bancos, Cartões e Cheque Especial
   const [contas, setContas] = useState<ContaBancaria[]>([]);
@@ -256,7 +288,141 @@ export default function TelaConfig() {
     }
   }
 
+  async function handleExportarJson() {
+    setOcupadoBackup(true);
+    try {
+      const dadosLocais = await lerBanco();
+      const jsonContent = gerarConteudoBackupJson(dadosLocais);
+      const nomeArquivo = gerarNomeArquivoBackupJson();
+
+      if (Platform.OS === "web" && typeof document !== "undefined") {
+        const blob = new Blob([jsonContent], {
+          type: "application/json;charset=utf-8;",
+        });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.setAttribute("download", nomeArquivo);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+        avisar("Backup gerado", `Arquivo ${nomeArquivo} baixado com sucesso.`);
+        return;
+      }
+
+      const arquivo = new ExpoFile(Paths.cache, nomeArquivo);
+      arquivo.write(jsonContent);
+
+      const podeCompartilhar = await Sharing.isAvailableAsync();
+      if (!podeCompartilhar) {
+        avisar(
+          "Backup salvo",
+          `Arquivo salvo em: ${arquivo.uri}\n(Compartilhamento não disponível neste aparelho.)`,
+        );
+        return;
+      }
+
+      await Sharing.shareAsync(arquivo.uri, {
+        mimeType: "application/json",
+        dialogTitle: "Exportar Backup JSON (.json)",
+        UTI: "public.json",
+      });
+    } catch (e: any) {
+      avisar(
+        "Erro ao exportar backup",
+        e?.message || "Falha ao gerar o backup JSON.",
+      );
+    } finally {
+      setOcupadoBackup(false);
+    }
+  }
+
+  async function handleRestaurarJson() {
+    if (!podeEscrever) {
+      avisar(
+        "Acesso restrito",
+        "Perfil Visualizador não pode restaurar backups locais.",
+      );
+      return;
+    }
+
+    try {
+      let conteudoTexto: string | null = null;
+
+      if (Platform.OS === "web" && typeof document !== "undefined") {
+        conteudoTexto = await selecionarArquivoJsonWeb();
+      } else {
+        const res = await DocumentPicker.getDocumentAsync({
+          type: "*/*",
+          copyToCacheDirectory: true,
+          multiple: false,
+        });
+        if (res.canceled || !res.assets?.length) {
+          return;
+        }
+        const arquivo = new ExpoFile(res.assets[0].uri);
+        conteudoTexto = await arquivo.text();
+      }
+
+      if (conteudoTexto === null) return;
+
+      const leitura = validarEParsearBackupJson(conteudoTexto);
+      if (!leitura.valido) {
+        avisar("Arquivo inválido", leitura.erro);
+        return;
+      }
+
+      confirmar(
+        "Restaurar Backup (.json)",
+        formatarMensagemConfirmacaoBackup(leitura),
+        async () => {
+          setOcupadoBackup(true);
+          try {
+            await salvarBanco(leitura.dados);
+
+            // Limpa preferencias locais caso a conta/cartao nao exista no backup restaurado
+            const existeContaLocal = leitura.dados.contas_bancarias.some(
+              (c) => c.sync_uuid === contaLocalUuid && !c.excluido_em,
+            );
+            if (contaLocalUuid && !existeContaLocal) {
+              await setContaPrincipalLocalUuid("");
+            }
+
+            const existeCartaoLocal = leitura.dados.cartoes_credito.some(
+              (ct) => ct.sync_uuid === cartaoLocalUuid && ct.ativo === 1,
+            );
+            if (cartaoLocalUuid && !existeCartaoLocal) {
+              await setCartaoPrincipalLocalUuid("");
+            }
+
+            limparFormBanco();
+            await carregar();
+
+            avisar(
+              "Backup restaurado!",
+              `Dados restaurados com sucesso (${leitura.resumo.contas} contas, ${leitura.resumo.cartoes} cartões, ${leitura.resumo.lancamentos} lançamentos e ${leitura.resumo.comprasCartao} compras no cartão).`,
+            );
+          } catch (err: any) {
+            avisar(
+              "Erro ao restaurar",
+              err?.message || "Não foi possível gravar o backup no aparelho.",
+            );
+          } finally {
+            setOcupadoBackup(false);
+          }
+        },
+      );
+    } catch (e: any) {
+      avisar(
+        "Erro ao ler arquivo",
+        e?.message || "Não foi possível abrir o arquivo de backup.",
+      );
+    }
+  }
+
   async function handleExportarSql() {
+    setOcupadoBackup(true);
     try {
       const dadosLocais = await lerBanco();
       const sqlContent = gerarScriptBackupSql(dadosLocais, usuarioSyncId || 1);
@@ -304,9 +470,11 @@ export default function TelaConfig() {
         "Erro ao exportar SQL",
         e?.message || "Falha ao gerar o backup SQL.",
       );
+    } finally {
+      setOcupadoBackup(false);
     }
   }
-  
+
   function handleRestaurarDoPc() {
     confirmar(
       "Substituir dados deste aparelho",
@@ -1130,6 +1298,70 @@ export default function TelaConfig() {
         </View>
       </View>
 
+      {/* Backup e Restauração */}
+      <View style={styles.card}>
+        <View style={styles.cardHeader}>
+          <Text style={styles.cardHeaderText}>Backup e Restauração</Text>
+        </View>
+        <View style={styles.cardBody}>
+          <Text style={[styles.helperText, { marginTop: 0 }]}>
+            O arquivo JSON permite fazer backup e restaurar seus dados entre
+            celulares ou trocar cópias com o Sistema Web PHP sem precisar de
+            Wi-Fi.
+          </Text>
+
+          <View style={styles.btnBackupRow}>
+            <Pressable
+              style={[
+                styles.btnBackupExport,
+                ocupadoBackup && styles.btnDisabled,
+              ]}
+              onPress={handleExportarJson}
+              disabled={ocupadoBackup}
+            >
+              {ocupadoBackup ? (
+                <ActivityIndicator color="#fff" size="small" />
+              ) : (
+                <>
+                  <Ionicons
+                    name="cloud-download-outline"
+                    size={16}
+                    color="#fff"
+                  />
+                  <Text style={styles.btnPrimText}>Exportar (.json)</Text>
+                </>
+              )}
+            </Pressable>
+
+            <Pressable
+              style={[
+                styles.btnBackupImport,
+                (!podeEscrever || ocupadoBackup) && styles.btnDisabled,
+              ]}
+              onPress={handleRestaurarJson}
+              disabled={!podeEscrever || ocupadoBackup}
+            >
+              <Ionicons name="cloud-upload-outline" size={16} color="#b45309" />
+              <Text style={styles.btnOutlineWarnText}>Restaurar (.json)</Text>
+            </Pressable>
+          </View>
+
+          <View style={styles.divider} />
+
+          <Text style={[styles.helperText, { marginTop: 0 }]}>
+            Recuperação direta de banco de dados (MySQL / HeidiSQL):
+          </Text>
+          <Pressable
+            style={[styles.btnBackupSql, ocupadoBackup && styles.btnDisabled]}
+            onPress={handleExportarSql}
+            disabled={ocupadoBackup}
+          >
+            <Ionicons name="server-outline" size={16} color="#374151" />
+            <Text style={styles.btnSecText}>Exportar Backup SQL (.sql)</Text>
+          </Pressable>
+        </View>
+      </View>
+
       {/* Ajuda / Manual do Usuário */}
       <View style={styles.card}>
         <View style={styles.cardHeader}>
@@ -1146,12 +1378,6 @@ export default function TelaConfig() {
               Abrir Manual do Usuário (PDF)
             </Text>
           </Pressable>
-          <Pressable
-            style={[styles.btnSec, { marginTop: 8, alignItems: "center" }]}
-            onPress={handleExportarSql}
-          >
-            <Text style={styles.btnSecText}>Exportar Backup SQL (.sql)</Text>
-          </Pressable>
         </View>
       </View>
 
@@ -1166,7 +1392,7 @@ export default function TelaConfig() {
         <Text style={styles.btnBloquearText}>Bloquear Aplicação</Text>
       </Pressable>
 
-      <Text style={styles.versaoRodape}>APP Financeiro v1.5.1</Text>
+      <Text style={styles.versaoRodape}>APP Financeiro v1.6.0</Text>
     </ScrollView>
   );
 }
@@ -1344,6 +1570,42 @@ const styles = StyleSheet.create({
     backgroundColor: "#fff",
   },
   btnRow: { flexDirection: "row", gap: 8, marginTop: 12 },
+  btnBackupRow: { flexDirection: "row", gap: 8 },
+  btnBackupExport: {
+    flex: 1,
+    backgroundColor: "#198754",
+    paddingVertical: 10,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  },
+  btnBackupImport: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: "#d97706",
+    backgroundColor: "#fffbeb",
+    paddingVertical: 10,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  },
+  btnBackupSql: {
+    backgroundColor: "#e5e7eb",
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  },
+  btnDisabled: { opacity: 0.55 },
   btnPrim: {
     flex: 1,
     backgroundColor: "#198754",
