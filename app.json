@@ -12,7 +12,7 @@
     },
     "android": {
       "package": "com.apsantosf.financeiropessoal",
-      "versionCode": 24,
+      "versionCode": 26,
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/images/adaptive-icon.png"
