@@ -130,9 +130,23 @@ export default function RootLayout() {
       }
     });
 
-    // Atividade e troca de aba no navegador (Web)
+    // Atividade, idioma pt-BR (evita tradução automática quebrar o DOM) e troca de aba na Web
     let removerWebListeners: (() => void) | undefined;
     if (Platform.OS === "web" && typeof window !== "undefined") {
+      if (typeof document !== "undefined") {
+        document.documentElement.lang = "pt-BR";
+        document.documentElement.setAttribute("translate", "no");
+        document.documentElement.classList.add("notranslate");
+        if (
+          !document.querySelector('meta[name="google"][content="notranslate"]')
+        ) {
+          const meta = document.createElement("meta");
+          meta.name = "google";
+          meta.content = "notranslate";
+          document.head?.appendChild(meta);
+        }
+      }
+
       const eventos = [
         "mousemove",
         "mousedown",

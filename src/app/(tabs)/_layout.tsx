@@ -106,6 +106,19 @@ export default function TabsLayout() {
         }}
       />
       <Tabs.Screen
+        name="graficos"
+        options={{
+          title: "Gráficos",
+          tabBarIcon: ({ color }) => (
+            <Ionicons
+              name="bar-chart-outline"
+              size={22}
+              color={corIcone(color)}
+            />
+          ),
+        }}
+      />
+      <Tabs.Screen
         name="config"
         options={{
           title: "Sync / Config",
