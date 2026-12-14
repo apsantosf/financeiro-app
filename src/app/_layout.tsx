@@ -2,14 +2,7 @@
 
 import { Stack, usePathname, useRouter } from "expo-router";
 import { useEffect, useRef } from "react";
-import {
-  Alert,
-  AppState,
-  BackHandler,
-  Platform,
-  StyleSheet,
-  View,
-} from "react-native";
+import { AppState, Platform, StyleSheet, View } from "react-native";
 import {
   estaDesbloqueado,
   estaEmAutenticacaoBiometrica,
@@ -19,63 +12,7 @@ import {
   marcarDesbloqueado,
   registrarAtividade,
 } from "../services/authService";
-
-let verificandoAtualizacao = false;
-
-async function verificarAtualizacaoObrigatoria() {
-  if (Platform.OS !== "android" || __DEV__) return;
-  if (verificandoAtualizacao) return;
-
-  verificandoAtualizacao = true;
-  let alertaAberto = false;
-
-  try {
-    const { default: SpInAppUpdates, IAUUpdateKind } =
-      await import("sp-react-native-in-app-updates");
-
-    const inAppUpdates = new SpInAppUpdates(false);
-    const result = await inAppUpdates.checkNeedsUpdate();
-
-    if (result.shouldUpdate) {
-      try {
-        await inAppUpdates.startUpdate({
-          updateType: IAUUpdateKind.IMMEDIATE,
-        });
-      } catch {
-        // Se o usuário cancelar a tela da Play Store, impede continuar sem atualizar
-        alertaAberto = true;
-        Alert.alert(
-          "Atualização obrigatória",
-          "Uma nova versão do APP Financeiro está disponível. É necessário atualizar para continuar usando o aplicativo.",
-          [
-            {
-              text: "Sair",
-              style: "cancel",
-              onPress: () => {
-                verificandoAtualizacao = false;
-                BackHandler.exitApp();
-              },
-            },
-            {
-              text: "Atualizar agora",
-              onPress: () => {
-                verificandoAtualizacao = false;
-                void verificarAtualizacaoObrigatoria();
-              },
-            },
-          ],
-          { cancelable: false },
-        );
-      }
-    }
-  } catch {
-    // Sem internet ou fora da Play Store: ignora e mantém o app funcionando offline
-  } finally {
-    if (!alertaAberto) {
-      verificandoAtualizacao = false;
-    }
-  }
-}
+import { verificarAtualizacaoObrigatoria } from "../services/updateService";
 
 export default function RootLayout() {
   const router = useRouter();
@@ -90,8 +27,14 @@ export default function RootLayout() {
 
   useEffect(() => {
     let ativo = true;
+    let timerRetorno: ReturnType<typeof setTimeout> | null = null;
 
-    void verificarAtualizacaoObrigatoria();
+    // Aguarda a Activity do Android e a Splash Screen finalizarem antes de consultar a Play Store
+    const timerInicial = setTimeout(() => {
+      if (ativo) {
+        void verificarAtualizacaoObrigatoria();
+      }
+    }, 1500);
 
     getTimeoutBloqueioMin().then((min) => {
       if (ativo) {
@@ -126,7 +69,12 @@ export default function RootLayout() {
     const subAppState = AppState.addEventListener("change", (nextState) => {
       if (nextState === "active") {
         verificarBloqueio();
-        void verificarAtualizacaoObrigatoria();
+        if (timerRetorno) clearTimeout(timerRetorno);
+        timerRetorno = setTimeout(() => {
+          if (ativo) {
+            void verificarAtualizacaoObrigatoria();
+          }
+        }, 600);
       }
     });
 
@@ -177,6 +125,8 @@ export default function RootLayout() {
 
     return () => {
       ativo = false;
+      clearTimeout(timerInicial);
+      if (timerRetorno) clearTimeout(timerRetorno);
       cancelarInscricao();
       clearInterval(intervalo);
       subAppState.remove();

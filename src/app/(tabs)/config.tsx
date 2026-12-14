@@ -8,6 +8,7 @@ import * as Sharing from "expo-sharing";
 import { useCallback, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Linking,
   Platform,
   Pressable,
@@ -60,6 +61,12 @@ import {
   sincronizarAgora,
   vincularDispositivo,
 } from "../../services/syncService";
+import {
+  abrirPaginaPlayStore,
+  verificarAtualizacaoManual,
+  VERSAO_APP_ATUAL,
+  VERSION_CODE_ATUAL,
+} from "../../services/updateService";
 import {
   formatarMensagemConfirmacaoBackup,
   gerarConteudoBackupJson,
@@ -133,6 +140,7 @@ export default function TelaConfig() {
   );
   const [ocupadoSync, setOcupadoSync] = useState(false);
   const [ocupadoBackup, setOcupadoBackup] = useState(false);
+  const [verificandoUpdate, setVerificandoUpdate] = useState(false);
 
   // Bancos, Cartões e Cheque Especial
   const [contas, setContas] = useState<ContaBancaria[]>([]);
@@ -672,10 +680,45 @@ export default function TelaConfig() {
     }
   }
 
+  async function handleVerificarAtualizacao() {
+    if (verificandoUpdate) return;
+    setVerificandoUpdate(true);
+    try {
+      const res = await verificarAtualizacaoManual();
+      if (res.status === "disponivel" && !res.podeAbrirLoja) {
+        return;
+      }
+      if (Platform.OS === "web") {
+        avisar(res.titulo, res.mensagem);
+        return;
+      }
+      if (res.podeAbrirLoja) {
+        Alert.alert(res.titulo, res.mensagem, [
+          { text: "Fechar", style: "cancel" },
+          {
+            text: "Abrir Play Store",
+            onPress: () => {
+              void abrirPaginaPlayStore();
+            },
+          },
+        ]);
+      } else {
+        Alert.alert(res.titulo, res.mensagem);
+      }
+    } finally {
+      setVerificandoUpdate(false);
+    }
+  }
+
   const totalCheque = contas.reduce(
     (acc, c) => acc + c.limite_cheque_especial,
     0,
   );
+
+  const textoVersaoRodape =
+    Platform.OS === "android" && VERSION_CODE_ATUAL > 0
+      ? `APP Financeiro v${VERSAO_APP_ATUAL} (build ${VERSION_CODE_ATUAL})`
+      : `APP Financeiro v${VERSAO_APP_ATUAL}`;
 
   return (
     <ScrollView
@@ -874,8 +917,7 @@ export default function TelaConfig() {
                           bloqueado && styles.chipTextDesabilitado,
                         ]}
                       >
-                        {bloqueado ? "🔒 " : ""}
-                        {c.nome}
+                        {`${bloqueado ? "🔒 " : ""}${c.nome}`}
                       </Text>
                     </Pressable>
                   );
@@ -939,8 +981,7 @@ export default function TelaConfig() {
                           bloqueado && styles.chipTextDesabilitado,
                         ]}
                       >
-                        {bloqueado ? "🔒 " : ""}
-                        {ct.nome}
+                        {`${bloqueado ? "🔒 " : ""}${ct.nome}`}
                       </Text>
                     </Pressable>
                   );
@@ -1058,7 +1099,7 @@ export default function TelaConfig() {
                             styles.timeoutChipTextAtivo,
                         ]}
                       >
-                        Particular ({usuarioNome || "Meu"})
+                        {`Particular (${usuarioNome || "Meu"})`}
                       </Text>
                     </Pressable>
                     {bancoUsuarioId !== null &&
@@ -1070,8 +1111,7 @@ export default function TelaConfig() {
                             styles.timeoutChipTextAtivo,
                           ]}
                         >
-                          Particular ({bancoTitularNome || `#${bancoUsuarioId}`}
-                          )
+                          {`Particular (${bancoTitularNome || `#${bancoUsuarioId}`})`}
                         </Text>
                       </View>
                     ) : null}
@@ -1092,7 +1132,7 @@ export default function TelaConfig() {
                     bancoPadrao && styles.padraoToggleTextAtivo,
                   ]}
                 >
-                  {bancoPadrao ? "☑" : "☐"} Conta padrão global do sistema
+                  {`${bancoPadrao ? "☑" : "☐"} Conta padrão global do sistema`}
                 </Text>
               </Pressable>
 
@@ -1163,14 +1203,14 @@ export default function TelaConfig() {
                         <Text style={styles.metaConta}>{infoConta}</Text>
                       ) : null}
                       <Text style={styles.meta}>
-                        Titular:{" "}
-                        {c.usuario_id
-                          ? c.titular_nome || `Usuário #${c.usuario_id}`
-                          : "Compartilhado / Empresa"}
+                        {`Titular: ${
+                          c.usuario_id
+                            ? c.titular_nome || `Usuário #${c.usuario_id}`
+                            : "Compartilhado / Empresa"
+                        }`}
                       </Text>
                       <Text style={styles.meta}>
-                        Saldo ini.: {brl(Number(c.saldo_inicial ?? 0))} •
-                        Limite: {brl(c.limite_cheque_especial)}
+                        {`Saldo ini.: ${brl(Number(c.saldo_inicial ?? 0))} • Limite: ${brl(c.limite_cheque_especial)}`}
                       </Text>
                     </View>
                     {podeEditarConta ? (
@@ -1187,7 +1227,7 @@ export default function TelaConfig() {
                     ) : podeEscrever && c.usuario_id ? (
                       <View style={styles.badgeBloqueado}>
                         <Text style={styles.badgeBloqueadoText}>
-                          🔒 {c.titular_nome || "Particular"}
+                          {`🔒 ${c.titular_nome || "Particular"}`}
                         </Text>
                       </View>
                     ) : null}
@@ -1251,7 +1291,7 @@ export default function TelaConfig() {
                   color={statusBio.disponivel ? "#198754" : "#9ca3af"}
                 />
                 <Text style={[styles.label, { marginTop: 0, marginBottom: 0 }]}>
-                  Desbloquear com {statusBio.rotulo}
+                  {`Desbloquear com ${statusBio.rotulo}`}
                 </Text>
               </View>
               <Text
@@ -1362,10 +1402,12 @@ export default function TelaConfig() {
         </View>
       </View>
 
-      {/* Ajuda / Manual do Usuário */}
+      {/* Ajuda, Manual e Atualizações */}
       <View style={styles.card}>
         <View style={styles.cardHeader}>
-          <Text style={styles.cardHeaderText}>Ajuda e Documentação</Text>
+          <Text style={styles.cardHeaderText}>
+            Ajuda, Manual e Atualizações
+          </Text>
         </View>
         <View style={styles.cardBody}>
           <Text style={[styles.helperText, { marginTop: 0 }]}>
@@ -1377,6 +1419,36 @@ export default function TelaConfig() {
             <Text style={styles.btnManualText}>
               Abrir Manual do Usuário (PDF)
             </Text>
+          </Pressable>
+
+          <View style={styles.divider} />
+
+          <Text style={[styles.helperText, { marginTop: 0 }]}>
+            Consulte a Google Play Store para verificar novas versões ou
+            diagnosticar a atualização automática.
+          </Text>
+          <Pressable
+            style={[
+              styles.btnVerificarUpdate,
+              verificandoUpdate && styles.btnDisabled,
+            ]}
+            onPress={handleVerificarAtualizacao}
+            disabled={verificandoUpdate}
+          >
+            {verificandoUpdate ? (
+              <ActivityIndicator color="#1f2937" size="small" />
+            ) : (
+              <>
+                <Ionicons
+                  name="refresh-circle-outline"
+                  size={17}
+                  color="#1f2937"
+                />
+                <Text style={styles.btnVerificarUpdateText}>
+                  Verificar atualizações (Play Store)
+                </Text>
+              </>
+            )}
           </Pressable>
         </View>
       </View>
@@ -1392,7 +1464,7 @@ export default function TelaConfig() {
         <Text style={styles.btnBloquearText}>Bloquear Aplicação</Text>
       </Pressable>
 
-      <Text style={styles.versaoRodape}>APP Financeiro v1.6.0</Text>
+      <Text style={styles.versaoRodape}>{textoVersaoRodape}</Text>
     </ScrollView>
   );
 }
@@ -1671,6 +1743,22 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   btnManualText: { color: "#fff", fontWeight: "700", fontSize: 13 },
+  btnVerificarUpdate: {
+    backgroundColor: "#f3f4f6",
+    borderWidth: 1,
+    borderColor: "#cbd5e1",
+    paddingVertical: 10,
+    borderRadius: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
+  btnVerificarUpdateText: {
+    color: "#1f2937",
+    fontWeight: "700",
+    fontSize: 13,
+  },
   btnBloquear: {
     backgroundColor: "#dc3545",
     paddingVertical: 11,

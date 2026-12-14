@@ -2,7 +2,7 @@
   "expo": {
     "name": "APP Financeiro",
     "slug": "financeiro-app",
-    "version": "1.7.0",
+    "version": "1.7.1",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "financeiroapp",
@@ -12,7 +12,7 @@
     },
     "android": {
       "package": "com.apsantosf.financeiropessoal",
-      "versionCode": 28,
+      "versionCode": 30,
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/images/adaptive-icon.png"
