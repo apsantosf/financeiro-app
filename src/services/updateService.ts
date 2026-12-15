@@ -2,6 +2,7 @@
 
 import Constants from "expo-constants";
 import { Alert, BackHandler, Linking, Platform } from "react-native";
+import SpInAppUpdates, { IAUUpdateKind } from "sp-react-native-in-app-updates";
 import appConfig from "../../app.json";
 
 const PACKAGE_ANDROID =
@@ -79,91 +80,85 @@ function interpretarErroPlayCore(err: unknown): string {
     : "Não foi possível consultar a Google Play Store (sem internet ou serviço indisponível).";
 }
 
-async function carregarModuloUpdates() {
-  const mod = await import("sp-react-native-in-app-updates");
-  const SpInAppUpdates = mod.default;
-  const IAUUpdateKind = mod.IAUUpdateKind;
-
-  if (!SpInAppUpdates) {
-    throw new Error(
-      "Módulo nativo sp-react-native-in-app-updates indisponível nesta compilação.",
-    );
-  }
-
-  return {
-    SpInAppUpdates,
-    immediateKind: IAUUpdateKind?.IMMEDIATE ?? 1,
-  };
+function exibirAlertaObrigatorio(inAppUpdates: SpInAppUpdates): void {
+  Alert.alert(
+    "Atualização Obrigatória",
+    "Uma nova versão do APP Financeiro está disponível na Google Play Store. É necessário atualizar para continuar usando o aplicativo.",
+    [
+      {
+        text: "Sair",
+        style: "cancel",
+        onPress: () => {
+          verificandoAtualizacao = false;
+          BackHandler.exitApp();
+        },
+      },
+      {
+        text: "Atualizar Agora",
+        onPress: () => {
+          inAppUpdates
+            .startUpdate({
+              updateType: IAUUpdateKind.IMMEDIATE,
+            })
+            .then(() => {
+              verificandoAtualizacao = false;
+            })
+            .catch(() => {
+              // Se cancelar ou falhar o fluxo nativo, mantém trava com opção de ir direto à loja
+              Alert.alert(
+                "Atualização pendente",
+                "Não foi possível concluir a atualização automática. Tente novamente ou abra a Google Play Store.",
+                [
+                  {
+                    text: "Abrir Play Store",
+                    onPress: () => {
+                      verificandoAtualizacao = false;
+                      void abrirPaginaPlayStore();
+                    },
+                  },
+                  {
+                    text: "Tentar novamente",
+                    onPress: () => exibirAlertaObrigatorio(inAppUpdates),
+                  },
+                ],
+                { cancelable: false },
+              );
+            });
+        },
+      },
+    ],
+    { cancelable: false },
+  );
 }
 
 /**
- * Verificação automática silenciosa (usada na abertura e retorno ao primeiro plano).
- * - Se não houver internet ou houver falha externa, mantém o app funcionando offline.
- * - Se houver atualização disponível na Play Store, exige a atualização imediata
- *   com fallback direto para a página da loja caso o fluxo interno seja cancelado/falhe.
+ * Verificação automática (mesmo padrão validado do UpdateHelper.ts):
+ * mostra o alerta travado antes de acionar startUpdate no clique do botão.
  */
 export async function verificarAtualizacaoObrigatoria(): Promise<void> {
   if (Platform.OS !== "android" || __DEV__) return;
   if (verificandoAtualizacao) return;
 
   verificandoAtualizacao = true;
-  let alertaAberto = false;
 
   try {
-    const { SpInAppUpdates, immediateKind } = await carregarModuloUpdates();
     const inAppUpdates = new SpInAppUpdates(false);
     const result = await inAppUpdates.checkNeedsUpdate();
 
     if (result?.shouldUpdate) {
-      try {
-        await inAppUpdates.startUpdate({
-          updateType: immediateKind,
-        });
-      } catch {
-        alertaAberto = true;
-        Alert.alert(
-          "Atualização obrigatória",
-          "Uma nova versão do APP Financeiro está disponível na Google Play Store. É necessário atualizar para continuar usando o aplicativo.",
-          [
-            {
-              text: "Sair",
-              style: "cancel",
-              onPress: () => {
-                verificandoAtualizacao = false;
-                BackHandler.exitApp();
-              },
-            },
-            {
-              text: "Abrir Play Store",
-              onPress: () => {
-                verificandoAtualizacao = false;
-                void abrirPaginaPlayStore();
-              },
-            },
-            {
-              text: "Atualizar agora",
-              onPress: () => {
-                verificandoAtualizacao = false;
-                void verificarAtualizacaoObrigatoria();
-              },
-            },
-          ],
-          { cancelable: false },
-        );
-      }
+      exibirAlertaObrigatorio(inAppUpdates);
+      return;
     }
-  } catch {
-    // Sem internet ou fora da Play Store: ignora e mantém o app operando offline
-  } finally {
-    if (!alertaAberto) {
-      verificandoAtualizacao = false;
-    }
+
+    verificandoAtualizacao = false;
+  } catch (error) {
+    console.log("Erro ao verificar atualização no Google Play:", error);
+    verificandoAtualizacao = false;
   }
 }
 
 /**
- * Verificação manual acionada pelo usuário na aba Config.
- * Exibe o diagnóstico real da Google Play Store (sem engolir erros silenciosamente).
+ * Verificação manual acionada na aba Config (exibe diagnóstico real da Play Store).
  */
 export async function verificarAtualizacaoManual(): Promise<ResultadoVerificacaoManual> {
   if (Platform.OS !== "android") {
@@ -185,31 +180,17 @@ export async function verificarAtualizacaoManual(): Promise<ResultadoVerificacao
   }
 
   try {
-    const { SpInAppUpdates, immediateKind } = await carregarModuloUpdates();
     const inAppUpdates = new SpInAppUpdates(false);
     const result = await inAppUpdates.checkNeedsUpdate();
 
     if (result?.shouldUpdate) {
-      try {
-        await inAppUpdates.startUpdate({
-          updateType: immediateKind,
-        });
-        return {
-          status: "disponivel",
-          titulo: "Atualização iniciada",
-          mensagem: "A tela de atualização da Google Play Store foi aberta.",
-          podeAbrirLoja: false,
-        };
-      } catch (errStart) {
-        return {
-          status: "disponivel",
-          titulo: "Nova versão disponível",
-          mensagem:
-            `A Google Play Store informou que existe uma atualização disponível${result.storeVersion ? ` (${result.storeVersion})` : ""}, mas a tela automática não foi concluída.\n\n` +
-            interpretarErroPlayCore(errStart),
-          podeAbrirLoja: true,
-        };
-      }
+      exibirAlertaObrigatorio(inAppUpdates);
+      return {
+        status: "disponivel",
+        titulo: "Nova versão disponível",
+        mensagem: "O aviso de atualização foi exibido na tela.",
+        podeAbrirLoja: false,
+      };
     }
 
     const detalhe = result?.reason ? `\nDetalhe: ${result.reason}` : "";
