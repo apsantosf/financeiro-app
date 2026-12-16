@@ -1,0 +1,20 @@
+32 (1.7.2) - Correção atualização Play Store
+
+<pt-BR>
+Melhorias da versão 1.7.2:
+
+• Correção na detecção automática de novas versões na Google Play Store.
+• Alerta de atualização obrigatória exibido antes do redirecionamento à loja.
+• Novo botão "Verificar atualizações (Play Store)" na aba Config para diagnóstico manual.
+• Versão instalada atualizada automaticamente no rodapé das configurações.
+</pt-BR>
+
+
+Keystore password: 8cde56e4680b9bfc1450264f1760e7c3
+
+Key alias: b0857209227e984d789697a08eb1a12d
+
+Key password: 3a7daa883fd5a9e48ef0dbe087afd9e4
+
+Arquivo da Keystore: @apsantosf__financeiro-app.jks (salvo na raiz da pasta financeiro-app)
+
