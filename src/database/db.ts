@@ -2,6 +2,11 @@
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Crypto from "expo-crypto";
+import {
+  limparUltimos4,
+  normalizarAnoValidade,
+  normalizarMesValidade,
+} from "../utils/validacaoCadastro";
 
 export type PeriodoDespesa = "ATE_15" | "APOS_15";
 
@@ -35,6 +40,7 @@ export function usuarioPodeOperar(
 export interface ContaBancaria {
   sync_uuid: string;
   nome: string;
+  banco_codigo?: string;
   agencia?: string;
   conta_corrente?: string;
   limite_cheque_especial: number;
@@ -50,6 +56,9 @@ export interface ContaBancaria {
 export interface CartaoCredito {
   sync_uuid: string;
   nome: string;
+  ultimos_4_digitos?: string | null;
+  mes_validade?: number | null;
+  ano_validade?: number | null;
   limite: number;
   dia_fechamento: number;
   dia_vencimento: number;
@@ -57,6 +66,7 @@ export interface CartaoCredito {
   conta_sync_uuid: string | null;
   usuario_id: number | null; // null = Compartilhado/Empresa
   titular_nome?: string | null;
+  excluido_em?: string | null;
   atualizado_em: string;
   pendente_sync: number;
 }
@@ -166,28 +176,47 @@ export async function lerBanco(): Promise<BancoLocal> {
 
     const contas_bancarias: ContaBancaria[] = (
       parsed.contas_bancarias ?? []
-    ).map((c: any) => ({
-      ...c,
-      limite_cheque_especial: Number(c.limite_cheque_especial ?? 0),
-      saldo_inicial: Number(c.saldo_inicial ?? 0),
-      eh_padrao: Number(c.eh_padrao ?? 0),
-      usuario_id: normalizarUsuarioId(c.usuario_id),
-      titular_nome: c.titular_nome ? String(c.titular_nome) : null,
-      pendente_sync: Number(c.pendente_sync ?? 0),
-    }));
+    ).map((c: any) => {
+      const rawCodigo = c.banco_codigo ?? c.codigo_banco;
+      const bancoCodigo =
+        rawCodigo !== null &&
+        rawCodigo !== undefined &&
+        String(rawCodigo).trim() !== ""
+          ? String(rawCodigo).trim()
+          : undefined;
+
+      return {
+        ...c,
+        banco_codigo: bancoCodigo,
+        limite_cheque_especial: Number(c.limite_cheque_especial ?? 0),
+        saldo_inicial: Number(c.saldo_inicial ?? 0),
+        eh_padrao: Number(c.eh_padrao ?? 0),
+        usuario_id: normalizarUsuarioId(c.usuario_id),
+        titular_nome: c.titular_nome ? String(c.titular_nome) : null,
+        excluido_em: c.excluido_em ?? null,
+        pendente_sync: Number(c.pendente_sync ?? 0),
+      };
+    });
 
     const cartoes_credito: CartaoCredito[] = (parsed.cartoes_credito ?? []).map(
-      (ct: any) => ({
-        ...ct,
-        limite: Number(ct.limite ?? 0),
-        dia_fechamento: Number(ct.dia_fechamento ?? 10),
-        dia_vencimento: Number(ct.dia_vencimento ?? 20),
-        ativo: Number(ct.ativo ?? 1),
-        conta_sync_uuid: ct.conta_sync_uuid ?? null,
-        usuario_id: normalizarUsuarioId(ct.usuario_id),
-        titular_nome: ct.titular_nome ? String(ct.titular_nome) : null,
-        pendente_sync: Number(ct.pendente_sync ?? 0),
-      }),
+      (ct: any) => {
+        const ult4 = limparUltimos4(ct.ultimos_4_digitos);
+        return {
+          ...ct,
+          ultimos_4_digitos: ult4.length === 4 ? ult4 : null,
+          mes_validade: normalizarMesValidade(ct.mes_validade),
+          ano_validade: normalizarAnoValidade(ct.ano_validade),
+          limite: Number(ct.limite ?? 0),
+          dia_fechamento: Number(ct.dia_fechamento ?? 10),
+          dia_vencimento: Number(ct.dia_vencimento ?? 20),
+          ativo: Number(ct.ativo ?? 1),
+          conta_sync_uuid: ct.conta_sync_uuid ?? null,
+          usuario_id: normalizarUsuarioId(ct.usuario_id),
+          titular_nome: ct.titular_nome ? String(ct.titular_nome) : null,
+          excluido_em: ct.excluido_em ?? null,
+          pendente_sync: Number(ct.pendente_sync ?? 0),
+        };
+      },
     );
 
     const lancamentos: Lancamento[] = (parsed.lancamentos ?? []).map(

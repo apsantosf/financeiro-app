@@ -45,10 +45,12 @@ import {
 } from "../../services/authService";
 import { listarCartoes } from "../../services/cartaoService";
 import {
+  descreverVinculosConta,
   excluirContaBancaria,
   getCartaoPrincipalLocalUuid,
   getContaPrincipalLocalUuid,
   listarContasBancarias,
+  obterVinculosConta,
   resolverCartaoPadraoAtual,
   resolverContaPadraoAtual,
   salvarContaBancaria,
@@ -150,6 +152,7 @@ export default function TelaConfig() {
   const [editContaUuid, setEditContaUuid] = useState<string | undefined>(
     undefined,
   );
+  const [bancoCodigo, setBancoCodigo] = useState("");
   const [bancoNome, setBancoNome] = useState("");
   const [bancoAgencia, setBancoAgencia] = useState("");
   const [bancoConta, setBancoConta] = useState("");
@@ -209,7 +212,9 @@ export default function TelaConfig() {
     setUsuarioPerfil(uPerf);
     setUltimoSync(ult);
     setContas(listaContas);
-    setCartoesAtivos(listaCartoes.filter((c) => c.ativo === 1));
+    setCartoesAtivos(
+      listaCartoes.filter((c) => c.ativo === 1 && !c.excluido_em),
+    );
     setTimeoutMin(tMin);
     setContaLocalUuid(localContaUuid);
     setCartaoLocalUuid(localCartaoUuid);
@@ -398,7 +403,10 @@ export default function TelaConfig() {
             }
 
             const existeCartaoLocal = leitura.dados.cartoes_credito.some(
-              (ct) => ct.sync_uuid === cartaoLocalUuid && ct.ativo === 1,
+              (ct) =>
+                ct.sync_uuid === cartaoLocalUuid &&
+                ct.ativo === 1 &&
+                !ct.excluido_em,
             );
             if (cartaoLocalUuid && !existeCartaoLocal) {
               await setCartaoPrincipalLocalUuid("");
@@ -540,6 +548,7 @@ export default function TelaConfig() {
 
   function limparFormBanco() {
     setEditContaUuid(undefined);
+    setBancoCodigo("");
     setBancoNome("");
     setBancoAgencia("");
     setBancoConta("");
@@ -556,6 +565,7 @@ export default function TelaConfig() {
     if (!podeEscrever || !podeEditarConta) return;
 
     setEditContaUuid(c.sync_uuid);
+    setBancoCodigo(c.banco_codigo ?? "");
     setBancoNome(c.nome);
     setBancoAgencia(c.agencia ?? "");
     setBancoConta(c.conta_corrente ?? "");
@@ -573,6 +583,7 @@ export default function TelaConfig() {
     try {
       await salvarContaBancaria({
         sync_uuid: editContaUuid,
+        banco_codigo: bancoCodigo,
         nome: bancoNome,
         agencia: bancoAgencia,
         conta_corrente: bancoConta,
@@ -589,12 +600,22 @@ export default function TelaConfig() {
     }
   }
 
-  function handleExcluirBanco(c: ContaBancaria) {
+  async function handleExcluirBanco(c: ContaBancaria) {
     const podeEditarConta =
       ehAdmin || usuarioPodeOperar(c.usuario_id, usuarioSyncId);
     if (!podeEscrever || !podeEditarConta) return;
 
+    const vinculos = await obterVinculosConta(c.sync_uuid);
+    if (vinculos.total > 0) {
+      avisar(
+        "Exclusão não permitida",
+        `Não é possível excluir o banco "${c.nome}" porque há registros vinculados (${descreverVinculosConta(vinculos)}).`,
+      );
+      return;
+    }
+
     const detalhe = [
+      c.banco_codigo ? `Cód. ${c.banco_codigo}` : "",
       c.agencia ? `Ag ${c.agencia}` : "",
       c.conta_corrente ? `CC ${c.conta_corrente}` : "",
     ]
@@ -603,8 +624,8 @@ export default function TelaConfig() {
     const rotulo = detalhe ? `${c.nome} (${detalhe})` : c.nome;
 
     confirmar(
-      "Remover conta bancária",
-      `Deseja remover "${rotulo}" (limite ${brl(c.limite_cheque_especial)})?`,
+      "Excluir conta bancária",
+      `Tem certeza que deseja excluir "${rotulo}"?`,
       async () => {
         try {
           await excluirContaBancaria(c.sync_uuid);
@@ -958,6 +979,9 @@ export default function TelaConfig() {
                     ct.usuario_id,
                     usuarioSyncId,
                   );
+                  const sufixoFinal = ct.ultimos_4_digitos
+                    ? ` (${ct.ultimos_4_digitos})`
+                    : "";
                   return (
                     <Pressable
                       key={`loc-card-${ct.sync_uuid}`}
@@ -981,7 +1005,7 @@ export default function TelaConfig() {
                           bloqueado && styles.chipTextDesabilitado,
                         ]}
                       >
-                        {`${bloqueado ? "🔒 " : ""}${ct.nome}`}
+                        {`${bloqueado ? "🔒 " : ""}${ct.nome}${sufixoFinal}`}
                       </Text>
                     </Pressable>
                   );
@@ -996,14 +1020,32 @@ export default function TelaConfig() {
 
           {podeEscrever ? (
             <>
-              <Text style={styles.label}>Nome do Banco</Text>
-              <TextInput
-                style={styles.input}
-                value={bancoNome}
-                onChangeText={setBancoNome}
-                placeholder="Ex: Banco do Brasil, Itaú..."
-                placeholderTextColor="#9ca3af"
-              />
+              <View style={styles.row2}>
+                <View style={{ flex: 0.8 }}>
+                  <Text style={styles.label}>Cód. Banco</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={bancoCodigo}
+                    onChangeText={(txt) =>
+                      setBancoCodigo(
+                        txt.replace(/[^0-9a-zA-Z]/g, "").slice(0, 10),
+                      )
+                    }
+                    placeholder="Ex: 001, 341"
+                    placeholderTextColor="#9ca3af"
+                  />
+                </View>
+                <View style={{ flex: 1.7 }}>
+                  <Text style={styles.label}>Nome do Banco</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={bancoNome}
+                    onChangeText={setBancoNome}
+                    placeholder="Ex: Banco do Brasil, Itaú..."
+                    placeholderTextColor="#9ca3af"
+                  />
+                </View>
+              </View>
 
               <View style={styles.row2}>
                 <View style={{ flex: 1 }}>
@@ -1163,6 +1205,7 @@ export default function TelaConfig() {
             <View style={{ marginTop: 12 }}>
               {contas.map((c) => {
                 const infoConta = [
+                  c.banco_codigo ? `Cód: ${c.banco_codigo}` : "",
                   c.agencia ? `Ag: ${c.agencia}` : "",
                   c.conta_corrente ? `CC: ${c.conta_corrente}` : "",
                 ]
@@ -1219,7 +1262,7 @@ export default function TelaConfig() {
                           <Text style={styles.linkEdit}>Editar</Text>
                         </Pressable>
                         {!ehPadraoRow ? (
-                          <Pressable onPress={() => handleExcluirBanco(c)}>
+                          <Pressable onPress={() => void handleExcluirBanco(c)}>
                             <Text style={styles.linkDel}>Excluir</Text>
                           </Pressable>
                         ) : null}

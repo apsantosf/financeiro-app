@@ -18,6 +18,7 @@ import {
   setConfig,
   usuarioPodeOperar,
 } from "../database/db";
+import { encontrarContaDuplicada } from "../utils/validacaoCadastro";
 import {
   AvisoDataNaoUtil,
   competenciaHoje,
@@ -150,6 +151,13 @@ export interface DadosMes {
     excedido: number;
   };
   alertasDiaNaoUtil: AlertaNaoUtil[];
+}
+
+export interface VinculosConta {
+  lancamentos: number;
+  despesasDiarias: number;
+  cartoes: number;
+  total: number;
 }
 
 function round2(n: number): number {
@@ -390,12 +398,12 @@ export async function setCartaoPrincipalLocalUuid(
 }
 
 /**
- * Resolve o banco padrão efetivo para o usuário neste aparelho:
- * 1) Escolha local explícita no aparelho (se operável pelo usuário)
- * 2) Banco padrão do usuário configurado no PC (recebido no sync, se operável)
- * 3) Primeira conta particular vinculada ao usuário logado
- * 4) Conta padrão global (se operável) ou primeira conta compartilhada
- * 5) Fallback: conta padrão global
+- Resolve o banco padrão efetivo para o usuário neste aparelho:
+- 1) Escolha local explícita no aparelho (se operável pelo usuário)
+- 2) Banco padrão do usuário configurado no PC (recebido no sync, se operável)
+- 3) Primeira conta particular vinculada ao usuário logado
+- 4) Conta padrão global (se operável) ou primeira conta compartilhada
+- 5) Fallback: conta padrão global
  */
 async function resolverContaEfetiva(
   banco: BancoLocal,
@@ -446,12 +454,12 @@ async function resolverContaEfetiva(
 }
 
 /**
- * Resolve o cartão de crédito padrão efetivo para o usuário neste aparelho:
- * 1) Escolha local explícita (se ativo e operável)
- * 2) Cartão padrão do usuário vindo do PC (se ativo e operável)
- * 3) Primeiro cartão particular do usuário logado
- * 4) Cartão compartilhado vinculado à conta padrão do usuário
- * 5) Primeiro cartão compartilhado ou fallback para primeiro ativo
+- Resolve o cartão de crédito padrão efetivo para o usuário neste aparelho:
+- 1) Escolha local explícita (se ativo e operável)
+- 2) Cartão padrão do usuário vindo do PC (se ativo e operável)
+- 3) Primeiro cartão particular do usuário logado
+- 4) Cartão compartilhado vinculado à conta padrão do usuário
+- 5) Primeiro cartão compartilhado ou fallback para primeiro ativo
  */
 async function resolverCartaoEfetivo(
   banco: BancoLocal,
@@ -459,7 +467,7 @@ async function resolverCartaoEfetivo(
   contaPadraoUuid: string | null,
 ): Promise<CartaoCredito | null> {
   const ativos = banco.cartoes_credito
-    .filter((c) => c.ativo === 1)
+    .filter((c) => c.ativo === 1 && !c.excluido_em)
     .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
 
   if (ativos.length === 0) return null;
@@ -936,7 +944,7 @@ export async function getDadosMes(competencia: string): Promise<DadosMes> {
 
   // 5. TODOS os cartões ativos (priorizando cartão padrão e cartões do usuário)
   const cartoesAtivos: CartaoAtivoDetalhado[] = banco.cartoes_credito
-    .filter((c) => c.ativo === 1)
+    .filter((c) => c.ativo === 1 && !c.excluido_em)
     .map((c) => {
       const contaCard = c.conta_sync_uuid
         ? mapaContas.get(c.conta_sync_uuid)
@@ -1784,9 +1792,59 @@ export async function listarContasBancarias(): Promise<ContaBancaria[]> {
   return ordenarContasAtivas(banco.contas_bancarias);
 }
 
+export function contarVinculosContaNoBanco(
+  banco: BancoLocal,
+  contaSyncUuid: string,
+): VinculosConta {
+  const lancamentos = banco.lancamentos.filter(
+    (l) => !l.excluido_em && l.conta_sync_uuid === contaSyncUuid,
+  ).length;
+  const despesasDiarias = banco.despesas_diarias.filter(
+    (d) => !d.excluido_em && d.conta_sync_uuid === contaSyncUuid,
+  ).length;
+  const cartoes = banco.cartoes_credito.filter(
+    (ct) => !ct.excluido_em && ct.conta_sync_uuid === contaSyncUuid,
+  ).length;
+
+  return {
+    lancamentos,
+    despesasDiarias,
+    cartoes,
+    total: lancamentos + despesasDiarias + cartoes,
+  };
+}
+
+export async function obterVinculosConta(
+  contaSyncUuid: string,
+): Promise<VinculosConta> {
+  const banco = await lerBanco();
+  return contarVinculosContaNoBanco(banco, contaSyncUuid);
+}
+
+export function descreverVinculosConta(v: VinculosConta): string {
+  const partes: string[] = [];
+  if (v.lancamentos > 0) {
+    partes.push(
+      `${v.lancamentos} ${v.lancamentos === 1 ? "lançamento" : "lançamentos"}`,
+    );
+  }
+  if (v.despesasDiarias > 0) {
+    partes.push(
+      `${v.despesasDiarias} ${v.despesasDiarias === 1 ? "despesa diária" : "despesas diárias"}`,
+    );
+  }
+  if (v.cartoes > 0) {
+    partes.push(
+      `${v.cartoes} ${v.cartoes === 1 ? "cartão vinculado" : "cartões vinculados"}`,
+    );
+  }
+  return partes.join(", ");
+}
+
 export async function salvarContaBancaria(dados: {
   sync_uuid?: string;
   nome: string;
+  banco_codigo?: string;
   agencia?: string;
   conta_corrente?: string;
   limite_cheque_especial: number;
@@ -1798,6 +1856,7 @@ export async function salvarContaBancaria(dados: {
   const nome = dados.nome.trim();
   if (!nome) throw new Error("Informe o nome do banco.");
 
+  const bancoCodigo = (dados.banco_codigo ?? "").trim();
   const agencia = (dados.agencia ?? "").trim();
   const contaCorrente = (dados.conta_corrente ?? "").trim();
 
@@ -1806,6 +1865,32 @@ export async function salvarContaBancaria(dados: {
     getUsuarioSyncId(),
     getUsuarioSyncPerfil(),
   ]);
+
+  const duplicada = encontrarContaDuplicada(
+    banco.contas_bancarias,
+    {
+      nome,
+      banco_codigo: bancoCodigo,
+      agencia,
+      conta_corrente: contaCorrente,
+    },
+    dados.sync_uuid,
+  );
+  if (duplicada) {
+    const detalhe = [
+      duplicada.banco_codigo ? `Cód. ${duplicada.banco_codigo}` : "",
+      duplicada.agencia ? `Ag ${duplicada.agencia}` : "",
+      duplicada.conta_corrente ? `CC ${duplicada.conta_corrente}` : "",
+    ]
+      .filter(Boolean)
+      .join(" • ");
+    throw new Error(
+      detalhe
+        ? `Já existe um banco cadastrado com esses dados (${duplicada.nome} — ${detalhe}).`
+        : `Já existe um banco cadastrado com o nome "${duplicada.nome}".`,
+    );
+  }
+
   const ehAdmin = perfil === "ADMIN";
   const agora = agoraIso();
   const lim = Math.max(0, round2(dados.limite_cheque_especial));
@@ -1813,7 +1898,7 @@ export async function salvarContaBancaria(dados: {
 
   if (dados.sync_uuid) {
     const idx = banco.contas_bancarias.findIndex(
-      (c) => c.sync_uuid === dados.sync_uuid,
+      (c) => c.sync_uuid === dados.sync_uuid && !c.excluido_em,
     );
     if (idx >= 0) {
       const atual = banco.contas_bancarias[idx];
@@ -1836,6 +1921,7 @@ export async function salvarContaBancaria(dados: {
       banco.contas_bancarias[idx] = {
         ...atual,
         nome,
+        banco_codigo: bancoCodigo || undefined,
         agencia,
         conta_corrente: contaCorrente,
         limite_cheque_especial: lim,
@@ -1872,6 +1958,7 @@ export async function salvarContaBancaria(dados: {
     banco.contas_bancarias.push({
       sync_uuid: gerarUuid(),
       nome,
+      banco_codigo: bancoCodigo || undefined,
       agencia,
       conta_corrente: contaCorrente,
       limite_cheque_especial: lim,
@@ -1895,7 +1982,9 @@ export async function excluirContaBancaria(syncUuid: string): Promise<void> {
     getUsuarioSyncId(),
     getUsuarioSyncPerfil(),
   ]);
-  const item = banco.contas_bancarias.find((c) => c.sync_uuid === syncUuid);
+  const item = banco.contas_bancarias.find(
+    (c) => c.sync_uuid === syncUuid && !c.excluido_em,
+  );
   if (!item) return;
 
   if (perfil !== "ADMIN" && !usuarioPodeOperar(item.usuario_id, usuarioId)) {
@@ -1910,10 +1999,22 @@ export async function excluirContaBancaria(syncUuid: string): Promise<void> {
     );
   }
 
+  const vinculos = contarVinculosContaNoBanco(banco, syncUuid);
+  if (vinculos.total > 0) {
+    throw new Error(
+      `Não é possível excluir o banco "${item.nome}" porque há registros vinculados (${descreverVinculosConta(vinculos)}).`,
+    );
+  }
+
   const agora = agoraIso();
   item.excluido_em = agora;
   item.eh_padrao = 0;
   item.atualizado_em = agora;
   item.pendente_sync = 1;
   await salvarBanco(banco);
+
+  const localUuid = await getConfig("conta_principal_local_uuid", "");
+  if (localUuid === syncUuid) {
+    await setConfig("conta_principal_local_uuid", "");
+  }
 }

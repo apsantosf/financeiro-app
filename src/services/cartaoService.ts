@@ -5,13 +5,21 @@ import {
   BancoLocal,
   CartaoCredito,
   gerarUuid,
+  getConfig,
   getUsuarioSyncId,
   getUsuarioSyncPerfil,
   lerBanco,
   PeriodoDespesa,
   salvarBanco,
+  setConfig,
   usuarioPodeOperar,
 } from "../database/db";
+import {
+  formatarValidadeCartao,
+  normalizarAnoValidade,
+  normalizarMesValidade,
+  verificarDuplicidadeCartao,
+} from "../utils/validacaoCadastro";
 import { deslocarCompetencia } from "./calendarioHelper";
 
 export type TipoValorParcelado = "VALOR_TOTAL" | "VALOR_PARCELA";
@@ -21,6 +29,64 @@ export interface UsoLimiteCartao {
   usado: number;
   disponivel: number;
   percentual: number;
+}
+
+export type ResultadoSalvarCartao =
+  | { status: "SALVO" }
+  | {
+      status: "AVISO_VALIDADE_DIFERENTE";
+      mensagem: string;
+    };
+
+export interface VinculosCartao {
+  compras: number;
+  parcelas: number;
+  lancamentosFatura: number;
+  total: number;
+}
+
+export function contarVinculosCartaoNoBanco(
+  banco: BancoLocal,
+  cartaoSyncUuid: string,
+): VinculosCartao {
+  const compras = banco.compras_cartao.filter(
+    (cp) => cp.cartao_sync_uuid === cartaoSyncUuid,
+  ).length;
+  const parcelas = banco.parcelas_cartao.filter(
+    (p) => p.cartao_sync_uuid === cartaoSyncUuid,
+  ).length;
+  const lancamentosFatura = banco.lancamentos.filter(
+    (l) => !l.excluido_em && l.cartao_sync_uuid === cartaoSyncUuid,
+  ).length;
+
+  return {
+    compras,
+    parcelas,
+    lancamentosFatura,
+    total: compras + parcelas + lancamentosFatura,
+  };
+}
+
+export async function obterVinculosCartao(
+  cartaoSyncUuid: string,
+): Promise<VinculosCartao> {
+  const banco = await lerBanco();
+  return contarVinculosCartaoNoBanco(banco, cartaoSyncUuid);
+}
+
+export function descreverVinculosCartao(v: VinculosCartao): string {
+  const partes: string[] = [];
+  if (v.compras > 0) {
+    partes.push(`${v.compras} ${v.compras === 1 ? "compra" : "compras"}`);
+  } else if (v.parcelas > 0) {
+    partes.push(`${v.parcelas} ${v.parcelas === 1 ? "parcela" : "parcelas"}`);
+  }
+  if (v.lancamentosFatura > 0) {
+    partes.push(
+      `${v.lancamentosFatura} ${v.lancamentosFatura === 1 ? "fatura" : "faturas"}`,
+    );
+  }
+  return partes.join(" e ");
 }
 
 function verificarPermissaoCartao(
@@ -100,6 +166,7 @@ export function calcularUsoLimiteCartoesNoBanco(
 
   const resultado: Record<string, UsoLimiteCartao> = {};
   for (const c of banco.cartoes_credito) {
+    if (c.excluido_em) continue;
     const limite = Math.max(0, Number(c.limite || 0));
     const usado = Math.max(0, somaPorCartao[c.sync_uuid] ?? 0);
     const disponivel = Math.max(0, Math.round((limite - usado) * 100) / 100);
@@ -125,7 +192,7 @@ export function sincronizarFaturaNoBanco(
   competencia: string,
 ): void {
   const cartao = banco.cartoes_credito.find(
-    (c) => c.sync_uuid === cartaoSyncUuid,
+    (c) => c.sync_uuid === cartaoSyncUuid && !c.excluido_em,
   );
   if (!cartao) return;
 
@@ -216,15 +283,20 @@ export function sincronizarFaturaNoBanco(
 
 export async function listarCartoes(): Promise<CartaoCredito[]> {
   const banco = await lerBanco();
-  return [...banco.cartoes_credito].sort((a, b) => {
-    if (b.ativo !== a.ativo) return b.ativo - a.ativo;
-    return a.nome.localeCompare(b.nome, "pt-BR");
-  });
+  return banco.cartoes_credito
+    .filter((c) => !c.excluido_em)
+    .sort((a, b) => {
+      if (b.ativo !== a.ativo) return b.ativo - a.ativo;
+      return a.nome.localeCompare(b.nome, "pt-BR");
+    });
 }
 
 export async function salvarCartao(dados: {
   sync_uuid?: string;
   nome: string;
+  ultimos_4_digitos?: string | null;
+  mes_validade?: number | null;
+  ano_validade?: number | null;
   limite: number;
   dia_fechamento: number;
   dia_vencimento: number;
@@ -232,15 +304,84 @@ export async function salvarCartao(dados: {
   conta_sync_uuid?: string | null;
   usuario_id?: number | null;
   titular_nome?: string | null;
-}): Promise<void> {
+  permitirValidadeDiferente?: boolean;
+}): Promise<ResultadoSalvarCartao> {
   const nome = dados.nome.trim();
   if (!nome) throw new Error("Informe o nome do cartão.");
+
+  const ult4Digitos = String(dados.ultimos_4_digitos ?? "").replace(/\D/g, "");
+  if (ult4Digitos.length > 0 && ult4Digitos.length !== 4) {
+    throw new Error(
+      "Informe exatamente os 4 últimos dígitos do cartão (ou deixe em branco).",
+    );
+  }
+  const ultimos4 = ult4Digitos.length === 4 ? ult4Digitos : null;
+
+  const temMesInformado =
+    dados.mes_validade !== null && dados.mes_validade !== undefined;
+  const temAnoInformado =
+    dados.ano_validade !== null && dados.ano_validade !== undefined;
+
+  const mesValidade = normalizarMesValidade(dados.mes_validade);
+  const anoValidade = normalizarAnoValidade(dados.ano_validade);
+
+  if (temMesInformado && mesValidade === null) {
+    throw new Error("Mês de validade inválido (informe de 01 a 12).");
+  }
+  if (temAnoInformado && anoValidade === null) {
+    throw new Error("Ano de validade inválido (ex: 2028).");
+  }
+  if ((mesValidade !== null) !== (anoValidade !== null)) {
+    throw new Error(
+      "Informe tanto o mês quanto o ano de validade do cartão (ou deixe ambos em branco).",
+    );
+  }
 
   const [banco, usuarioId, perfil] = await Promise.all([
     lerBanco(),
     getUsuarioSyncId(),
     getUsuarioSyncPerfil(),
   ]);
+
+  const dup = verificarDuplicidadeCartao(
+    banco.cartoes_credito,
+    {
+      nome,
+      ultimos_4_digitos: ultimos4,
+      mes_validade: mesValidade,
+      ano_validade: anoValidade,
+    },
+    dados.sync_uuid,
+  );
+
+  if (dup.tipo === "EXATO") {
+    const detFinal = dup.cartao.ultimos_4_digitos
+      ? ` final ${dup.cartao.ultimos_4_digitos}`
+      : "";
+    const detVal = formatarValidadeCartao(
+      dup.cartao.mes_validade,
+      dup.cartao.ano_validade,
+    );
+    throw new Error(
+      `Este cartão já está cadastrado (${dup.cartao.nome}${detFinal}${detVal ? `, validade ${detVal}` : ""}).`,
+    );
+  }
+
+  if (
+    dup.tipo === "MESMO_FINAL_VALIDADE_DIFERENTE" &&
+    !dados.permitirValidadeDiferente
+  ) {
+    const valExist = formatarValidadeCartao(
+      dup.cartao.mes_validade,
+      dup.cartao.ano_validade,
+    );
+    const valNova = formatarValidadeCartao(mesValidade, anoValidade);
+    return {
+      status: "AVISO_VALIDADE_DIFERENTE",
+      mensagem: `Já existe um cartão "${dup.cartao.nome}" final ${dup.cartao.ultimos_4_digitos} com validade ${valExist}. Deseja cadastrar mesmo assim com a validade ${valNova}?`,
+    };
+  }
+
   const ehAdmin = perfil === "ADMIN";
   const agora = agoraIso();
   const diaFech = Math.max(1, Math.min(31, Math.round(dados.dia_fechamento)));
@@ -248,7 +389,7 @@ export async function salvarCartao(dados: {
 
   if (dados.sync_uuid) {
     const idx = banco.cartoes_credito.findIndex(
-      (c) => c.sync_uuid === dados.sync_uuid,
+      (c) => c.sync_uuid === dados.sync_uuid && !c.excluido_em,
     );
     if (idx >= 0) {
       const anterior = banco.cartoes_credito[idx];
@@ -266,6 +407,9 @@ export async function salvarCartao(dados: {
       banco.cartoes_credito[idx] = {
         ...anterior,
         nome,
+        ultimos_4_digitos: ultimos4,
+        mes_validade: mesValidade,
+        ano_validade: anoValidade,
         limite: Math.max(0, dados.limite),
         dia_fechamento: diaFech,
         dia_vencimento: diaVenc,
@@ -307,6 +451,9 @@ export async function salvarCartao(dados: {
     banco.cartoes_credito.push({
       sync_uuid: gerarUuid(),
       nome,
+      ultimos_4_digitos: ultimos4,
+      mes_validade: mesValidade,
+      ano_validade: anoValidade,
       limite: Math.max(0, dados.limite),
       dia_fechamento: diaFech,
       dia_vencimento: diaVenc,
@@ -314,12 +461,52 @@ export async function salvarCartao(dados: {
       conta_sync_uuid: dados.conta_sync_uuid || null,
       usuario_id: dados.usuario_id ?? null,
       titular_nome: dados.titular_nome ?? null,
+      excluido_em: null,
       atualizado_em: agora,
       pendente_sync: 1,
     });
   }
 
   await salvarBanco(banco);
+  return { status: "SALVO" };
+}
+
+export async function excluirCartao(syncUuid: string): Promise<void> {
+  const [banco, usuarioId, perfil] = await Promise.all([
+    lerBanco(),
+    getUsuarioSyncId(),
+    getUsuarioSyncPerfil(),
+  ]);
+
+  const item = banco.cartoes_credito.find(
+    (c) => c.sync_uuid === syncUuid && !c.excluido_em,
+  );
+  if (!item) return;
+
+  if (perfil !== "ADMIN" && !usuarioPodeOperar(item.usuario_id, usuarioId)) {
+    throw new Error(
+      `Acesso negado: o cartão '${item.nome}' é particular de ${item.titular_nome || "outro usuário"}.`,
+    );
+  }
+
+  const vinculos = contarVinculosCartaoNoBanco(banco, syncUuid);
+  if (vinculos.total > 0) {
+    throw new Error(
+      `Não é possível excluir o cartão "${item.nome}" porque há lançamentos vinculados (${descreverVinculosCartao(vinculos)}). Se não usa mais este cartão, edite-o e marque como Inativo.`,
+    );
+  }
+
+  const agora = agoraIso();
+  item.excluido_em = agora;
+  item.ativo = 0;
+  item.atualizado_em = agora;
+  item.pendente_sync = 1;
+  await salvarBanco(banco);
+
+  const localUuid = await getConfig("cartao_principal_local_uuid", "");
+  if (localUuid === syncUuid) {
+    await setConfig("cartao_principal_local_uuid", "");
+  }
 }
 
 export async function registrarCompraCartao(params: {
@@ -339,7 +526,10 @@ export async function registrarCompraCartao(params: {
     getUsuarioSyncId(),
   ]);
   const cartao = banco.cartoes_credito.find(
-    (c) => c.sync_uuid === params.cartao_sync_uuid && c.ativo === 1,
+    (c) =>
+      c.sync_uuid === params.cartao_sync_uuid &&
+      c.ativo === 1 &&
+      !c.excluido_em,
   );
   if (!cartao) throw new Error("Cartão não encontrado ou inativo.");
 

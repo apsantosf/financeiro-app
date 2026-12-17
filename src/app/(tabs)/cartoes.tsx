@@ -31,8 +31,11 @@ import {
 } from "../../services/calendarioHelper";
 import {
   alternarConciliacaoParcela,
+  descreverVinculosCartao,
   estornarCompraCartao,
+  excluirCartao,
   listarCartoes,
+  obterVinculosCartao,
   registrarCompraCartao,
   salvarCartao,
   TipoValorParcelado,
@@ -57,6 +60,7 @@ import {
 } from "../../utils/mascaras";
 import { webTooltip } from "../../utils/tooltip";
 import { avisar, brl, confirmar } from "../../utils/ui";
+import { formatarValidadeCartao } from "../../utils/validacaoCadastro";
 
 export default function TelaCartoes() {
   const [comp, setComp] = useState(competenciaHoje());
@@ -93,6 +97,9 @@ export default function TelaCartoes() {
     undefined,
   );
   const [cardNome, setCardNome] = useState("");
+  const [cardUlt4, setCardUlt4] = useState("");
+  const [cardMesVal, setCardMesVal] = useState("");
+  const [cardAnoVal, setCardAnoVal] = useState("");
   const [cardLimite, setCardLimite] = useState("R$ 0,00");
   const [cardFech, setCardFech] = useState("10");
   const [cardVenc, setCardVenc] = useState("20");
@@ -217,6 +224,9 @@ export default function TelaCartoes() {
   function limparFormCartao() {
     setEditCartaoUuid(undefined);
     setCardNome("");
+    setCardUlt4("");
+    setCardMesVal("");
+    setCardAnoVal("");
     setCardLimite("R$ 0,00");
     setCardFech("10");
     setCardVenc("20");
@@ -233,6 +243,11 @@ export default function TelaCartoes() {
 
     setEditCartaoUuid(c.sync_uuid);
     setCardNome(c.nome);
+    setCardUlt4(c.ultimos_4_digitos ?? "");
+    setCardMesVal(
+      c.mes_validade ? String(c.mes_validade).padStart(2, "0") : "",
+    );
+    setCardAnoVal(c.ano_validade ? String(c.ano_validade) : "");
     setCardLimite(numeroParaMoedaInput(c.limite));
     setCardFech(String(c.dia_fechamento));
     setCardVenc(String(c.dia_vencimento));
@@ -242,24 +257,85 @@ export default function TelaCartoes() {
     setCardTitularNome(c.titular_nome ?? null);
   }
 
+  async function executarSalvarCartao(permitirValidadeDiferente: boolean) {
+    const mesNum = cardMesVal.trim() ? Number(cardMesVal.trim()) : null;
+    const anoNum = cardAnoVal.trim() ? Number(cardAnoVal.trim()) : null;
+
+    const res = await salvarCartao({
+      sync_uuid: editCartaoUuid,
+      nome: cardNome,
+      ultimos_4_digitos: cardUlt4.trim() || null,
+      mes_validade: mesNum,
+      ano_validade: anoNum,
+      limite: parseMoedaInput(cardLimite),
+      dia_fechamento: Number(cardFech) || 10,
+      dia_vencimento: Number(cardVenc) || 20,
+      ativo: cardAtivo,
+      conta_sync_uuid: cardContaUuid || null,
+      usuario_id: cardUsuarioId,
+      titular_nome: cardTitularNome,
+      permitirValidadeDiferente,
+    });
+
+    if (res.status === "AVISO_VALIDADE_DIFERENTE") {
+      confirmar("Cartão com mesmo final", res.mensagem, async () => {
+        try {
+          await executarSalvarCartao(true);
+        } catch (e: any) {
+          avisar("Erro", e?.message || "Não foi possível salvar o cartão.");
+        }
+      });
+      return;
+    }
+
+    limparFormCartao();
+    await carregar();
+  }
+
   async function handleSalvarCartao() {
     try {
-      await salvarCartao({
-        sync_uuid: editCartaoUuid,
-        nome: cardNome,
-        limite: parseMoedaInput(cardLimite),
-        dia_fechamento: Number(cardFech) || 10,
-        dia_vencimento: Number(cardVenc) || 20,
-        ativo: cardAtivo,
-        conta_sync_uuid: cardContaUuid || null,
-        usuario_id: cardUsuarioId,
-        titular_nome: cardTitularNome,
-      });
-      limparFormCartao();
-      await carregar();
+      await executarSalvarCartao(false);
     } catch (e: any) {
       avisar("Erro", e?.message || "Não foi possível salvar o cartão.");
     }
+  }
+
+  async function handleExcluirCartao(c: CartaoCredito) {
+    const podeEditarCard =
+      ehAdmin || usuarioPodeOperar(c.usuario_id, usuarioSyncId);
+    if (!podeEscrever || !podeEditarCard) return;
+
+    const vinculos = await obterVinculosCartao(c.sync_uuid);
+    if (vinculos.total > 0) {
+      avisar(
+        "Exclusão não permitida",
+        `Não é possível excluir o cartão "${c.nome}" porque há lançamentos vinculados (${descreverVinculosCartao(vinculos)}). Se não usa mais este cartão, edite-o e marque como Inativo.`,
+      );
+      return;
+    }
+
+    const validade = formatarValidadeCartao(c.mes_validade, c.ano_validade);
+    const detalhe = [
+      c.ultimos_4_digitos ? `final ${c.ultimos_4_digitos}` : "",
+      validade ? `val. ${validade}` : "",
+    ]
+      .filter(Boolean)
+      .join(" • ");
+    const rotulo = detalhe ? `${c.nome} (${detalhe})` : c.nome;
+
+    confirmar(
+      "Excluir cartão",
+      `Tem certeza que deseja excluir "${rotulo}"?`,
+      async () => {
+        try {
+          await excluirCartao(c.sync_uuid);
+          if (editCartaoUuid === c.sync_uuid) limparFormCartao();
+          await carregar();
+        } catch (e: any) {
+          avisar("Atenção", e?.message || "Não foi possível excluir o cartão.");
+        }
+      },
+    );
   }
 
   async function handleConciliar(parcela: ParcelaDetalhada) {
@@ -305,6 +381,9 @@ export default function TelaCartoes() {
               <View style={styles.badgePadraoTopo}>
                 <Text style={styles.badgePadraoTopoText}>
                   💳 Seu padrão: {cartaoPadrao.nome}
+                  {cartaoPadrao.ultimos_4_digitos
+                    ? ` (${cartaoPadrao.ultimos_4_digitos})`
+                    : ""}
                 </Text>
               </View>
             ) : null}
@@ -424,6 +503,15 @@ export default function TelaCartoes() {
             const barCor =
               limPerc >= 90 ? "#dc3545" : limPerc >= 70 ? "#ffc107" : "#198754";
 
+            const valStr = formatarValidadeCartao(
+              card.mes_validade,
+              card.ano_validade,
+            );
+            const idCardPartes = [
+              card.ultimos_4_digitos ? `Final ${card.ultimos_4_digitos}` : "",
+              valStr ? `Val. ${valStr}` : "",
+            ].filter(Boolean);
+
             let secaoAtual: string | null = null;
 
             return (
@@ -459,6 +547,9 @@ export default function TelaCartoes() {
                       ) : null}
                     </View>
                     <Text style={styles.cardSubWhite}>
+                      {idCardPartes.length > 0
+                        ? `${idCardPartes.join(" • ")} • `
+                        : ""}
                       Fech. dia {card.dia_fechamento} • Venc. dia{" "}
                       {card.dia_vencimento} • Banco:{" "}
                       {card.conta_nome ||
@@ -658,6 +749,9 @@ export default function TelaCartoes() {
                 {cartoesAtivos.map((c) => {
                   const ativo = compraCartaoUuid === c.sync_uuid;
                   const bloqueado = !c.pode_operar;
+                  const sufixoFinal = c.ultimos_4_digitos
+                    ? ` ••${c.ultimos_4_digitos}`
+                    : "";
                   return (
                     <Pressable
                       key={c.sync_uuid}
@@ -682,7 +776,8 @@ export default function TelaCartoes() {
                         ]}
                       >
                         {bloqueado ? "🔒 " : ""}
-                        {c.nome} (
+                        {c.nome}
+                        {sufixoFinal} (
                         {c.conta_nome || nomeBancoPorUuid(c.conta_sync_uuid)})
                         {!bloqueado && c.eh_padrao_usuario
                           ? " [Seu padrão]"
@@ -827,6 +922,51 @@ export default function TelaCartoes() {
                 placeholder="Ex: Banco do Brasil, XP..."
                 placeholderTextColor="#9ca3af"
               />
+
+              <View style={styles.row3}>
+                <View style={{ flex: 1.2 }}>
+                  <Text style={styles.label}>4 Últ. Dígitos</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={cardUlt4}
+                    onChangeText={(t) =>
+                      setCardUlt4(t.replace(/\D/g, "").slice(0, 4))
+                    }
+                    keyboardType="number-pad"
+                    maxLength={4}
+                    placeholder="Ex: 1234"
+                    placeholderTextColor="#9ca3af"
+                  />
+                </View>
+                <View style={{ flex: 0.9 }}>
+                  <Text style={styles.label}>Mês Val.</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={cardMesVal}
+                    onChangeText={(t) =>
+                      setCardMesVal(t.replace(/\D/g, "").slice(0, 2))
+                    }
+                    keyboardType="number-pad"
+                    maxLength={2}
+                    placeholder="MM"
+                    placeholderTextColor="#9ca3af"
+                  />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.label}>Ano Val.</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={cardAnoVal}
+                    onChangeText={(t) =>
+                      setCardAnoVal(t.replace(/\D/g, "").slice(0, 4))
+                    }
+                    keyboardType="number-pad"
+                    maxLength={4}
+                    placeholder="AAAA"
+                    placeholderTextColor="#9ca3af"
+                  />
+                </View>
+              </View>
 
               <Text style={styles.label}>Banco da Fatura</Text>
               <View style={styles.chipRow}>
@@ -1016,12 +1156,26 @@ export default function TelaCartoes() {
               {todosCartoes.map((c) => {
                 const podeEditarCard =
                   ehAdmin || usuarioPodeOperar(c.usuario_id, usuarioSyncId);
+                const valStr = formatarValidadeCartao(
+                  c.mes_validade,
+                  c.ano_validade,
+                );
+                const infoCard = [
+                  c.ultimos_4_digitos ? `Final: ${c.ultimos_4_digitos}` : "",
+                  valStr ? `Val.: ${valStr}` : "",
+                ]
+                  .filter(Boolean)
+                  .join(" • ");
+
                 return (
                   <View key={c.sync_uuid} style={styles.cardListItem}>
                     <View style={{ flex: 1, paddingRight: 8 }}>
                       <Text style={styles.itemDesc}>
                         {c.nome} {!c.ativo ? "(Inativo)" : ""}
                       </Text>
+                      {infoCard ? (
+                        <Text style={styles.itemMeta}>{infoCard}</Text>
+                      ) : null}
                       <Text style={styles.itemMeta}>
                         Banco: {nomeBancoPorUuid(c.conta_sync_uuid)} • Limite{" "}
                         {brl(c.limite)} • Fech. {c.dia_fechamento} • Venc.{" "}
@@ -1035,9 +1189,14 @@ export default function TelaCartoes() {
                       </Text>
                     </View>
                     {podeEditarCard ? (
-                      <Pressable onPress={() => editarCartaoExistente(c)}>
-                        <Text style={styles.linkEdit}>Editar</Text>
-                      </Pressable>
+                      <View style={styles.cardActions}>
+                        <Pressable onPress={() => editarCartaoExistente(c)}>
+                          <Text style={styles.linkEdit}>Editar</Text>
+                        </Pressable>
+                        <Pressable onPress={() => void handleExcluirCartao(c)}>
+                          <Text style={styles.linkDel}>Excluir</Text>
+                        </Pressable>
+                      </View>
                     ) : (
                       <View style={styles.badgeBloqueado}>
                         <Text style={styles.badgeBloqueadoText}>
@@ -1428,5 +1587,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderColor: "#f3f4f6",
   },
+  cardActions: { flexDirection: "row", gap: 12, alignItems: "center" },
   linkEdit: { fontSize: 12, color: "#0d6efd", fontWeight: "700" },
+  linkDel: { fontSize: 12, color: "#dc3545", fontWeight: "700" },
 });
